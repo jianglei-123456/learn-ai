@@ -9,13 +9,30 @@
 ## Curriculum Strategy (Confirmed 2026-07-20)
 **两阶段策略：**
 
-Phase 1 — 骨架篇（当前）：三个框架各走一遍核心 Agent 骨架
+Phase 1 — 骨架篇（✅ 已完成 2026-07-21）：三个框架各走一遍核心 Agent 骨架
   Spring AI 2.x:    ✅ Tool → Memory → Advisors → 5 Patterns
-  LangChain4j:      ⏳ Tool → Memory → agentic 编排
-  AgentScope Java:  ⬜ ReActAgent → HarnessAgent → Multi-agent
+  LangChain4j:      ✅ Tool → Memory → agentic 编排
+  AgentScope Java:  ✅ ReActAgent → HarnessAgent → Middleware → 子Agent
 
-Phase 2 — 专题篇（之后）：每专题三方横向对比
-  MCP、RAG、Structured Output、Streaming、Observability、Custom Advisor
+Phase 2 — 专题篇（每专题三方横向对比）
+
+  专题1:  Structured Output
+  专题2:  Streaming
+  专题3:  MCP
+  专题4:  知识管理（RAG + LLM Wiki 两条路径）
+  专题5:  Observability & Extensibility
+  专题6:  Memory & Context Management
+  专题7:  Testing & Evaluation
+  专题8:  Security & HITL
+  专题9:  Skills
+  专题10: Planning & Task Decomposition
+  专题11: Multimodal Agents
+  专题12: 趋势与生态（轻量总览）
+          - Agent Protocols (A2A / AG-UI)
+          - Model Selection & Cost Optimization
+          - Tool Design Patterns
+          - Prompt Engineering 最佳实践
+          - 其他按需补充
 
 ## Framework Priority
 三个框架均为 Java 生态：

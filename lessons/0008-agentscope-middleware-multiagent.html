@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第8课：AgentScope Middleware 与子 Agent 委派</title>
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+
+<h1>第8课：AgentScope Middleware 与子 Agent 委派</h1>
+
+<p>
+  前两课覆盖了 AgentScope 的核心 Agent 构建和工程底座。本课聚焦两个"深度能力"：
+  <strong>Middleware</strong>（五阶段管道，在不改写核心循环的前提下注入自定义逻辑）和
+  <strong>子 Agent 委派</strong>（将重任务委派出去，保持主 Agent 上下文精简）。
+  这标志着骨架篇"三个框架各走一遍核心 Agent 骨架"的终点。
+</p>
+
+<h2>第一部分：Middleware —— 五阶段拦截管道</h2>
+
+<p>AgentScope 2.0 用 Middleware 替代了 v1 的扁平 Hook 系统。五个 hook 位置覆盖从外层 reply 到底层模型 API 的全链路：</p>
+
+<pre><code>
+onAgent ─────────────────────────── 包裹一次完整的 reply 流程
+└── ReAct loop（每轮）
+    ├── onReasoning ─────────── 包裹一轮推理（输入组装 → 模型调用）
+    │   ├── onSystemPrompt ──── 每次组装 system prompt 时触发（Transformer 链）
+    │   └── onModelCall ─────── 包裹一次底层 ChatModel API 调用
+    └── onActing ────────────── 包裹一次工具调用执行
+</code></pre>
+
+<p>五种 hook 分两类：<strong>Onion</strong>（洋葱式，包裹内层逻辑，可在调用前后插入逻辑）和 <strong>Transformer</strong>（串行变换，前一个的输出作为后一个的输入，只有 onSystemPrompt 属于此类）。</p>
+
+<h3>内置 Middleware</h3>
+
+<table>
+  <tr><th>Middleware</th><th>位置</th><th>干什么</th></tr>
+  <tr><td><code>OtelTracingMiddleware</code></td><td>onAgent + onModelCall + onActing</td><td>OpenTelemetry 追踪，生成嵌套 span 树（agent → model → tool）</td></tr>
+  <tr><td><code>TaskReminderMiddleware</code></td><td>onReasoning</td><td>每轮推理前将 <code>AgentState.tasksContext</code> 渲染为 system-reminder 注入，防止长任务偏离计划</td></tr>
+</table>
+
+<h3>自定义 Middleware —— 四个实战模式</h3>
+
+<p>实现 <code>MiddlewareBase</code> 接口，只重写需要的 hook：</p>
+
+<pre><code>// 1. 计时中间件：记录每次模型调用的毫秒数
+public class TimingMiddleware implements MiddlewareBase {
+    @Override
+    public Flux&lt;AgentEvent&gt; onModelCall(
+            Agent agent, ModelCallInput input, Function&lt;ModelCallInput, Flux&lt;AgentEvent&gt;&gt; next) {
+        long start = System.nanoTime();
+        return next.apply(input)
+                .doFinally(sig -> System.out.println("[timing] " +
+                    (System.nanoTime() - start) / 1_000_000 + "ms"));
+    }
+}
+
+// 2. 动态 System Prompt：注入实时上下文
+public class DynamicContextMiddleware implements MiddlewareBase {
+    private final Supplier&lt;String&gt; contextFn;
+    @Override
+    public Mono&lt;String&gt; onSystemPrompt(Agent agent, String currentPrompt) {
+        return Mono.just(currentPrompt + "\n\n## Current Context\n" + contextFn.get());
+    }
+}
+
+// 3. 模型回退：主模型失败时切换备用模型
+public class ModelFallbackMiddleware implements MiddlewareBase {
+    private final Model fallback;
+    @Override
+    public Flux&lt;AgentEvent&gt; onModelCall(
+            Agent agent, ModelCallInput input, Function&lt;ModelCallInput, Flux&lt;AgentEvent&gt;&gt; next) {
+        return next.apply(input)
+            .onErrorResume(err ->
+                next.apply(new ModelCallInput(input.messages(), input.tools(), input.options(), fallback)));
+    }
+}
+
+// 4. 限速：两次模型调用之间强制最小间隔
+public class RateLimitMiddleware implements MiddlewareBase {
+    private final long minIntervalMs;
+    private final AtomicLong lastCall = new AtomicLong(0);
+    @Override
+    public Flux&lt;AgentEvent&gt; onModelCall(
+            Agent agent, ModelCallInput input, Function&lt;ModelCallInput, Flux&lt;AgentEvent&gt;&gt; next) {
+        long wait = minIntervalMs - (System.currentTimeMillis() - lastCall.get());
+        return (wait > 0 ? Mono.delay(Duration.ofMillis(wait)).then() : Mono.empty())
+            .thenMany(next.apply(input))
+            .doOnSubscribe(s -> lastCall.set(System.currentTimeMillis()));
+    }
+}</code></pre>
+
+<p>装备：</p>
+<pre><code>ReActAgent agent = ReActAgent.builder()
+    .name("assistant").sysPrompt("...").model("dashscope:qwen-plus")
+    .middlewares(List.of(new TimingMiddleware(), new RateLimitMiddleware(Duration.ofSeconds(1))))
+    .build();</code></pre>
+
+<div class="callout info">
+  <div class="callout-title">执行顺序</div>
+  <p>Onion 类 hook：<strong>列表中第一个 middleware 在最外层</strong>。<code>[mw1, mw2]</code> → 调用：mw1 前 → mw2 前 → 内部逻辑 → mw2 后 → mw1 后。
+  Transformer 类 hook（onSystemPrompt）：<strong>从左到右串行接力</strong>。
+  自定义 middleware 始终跑在 Harness 内置之前。</p>
+</div>
+
+<h2>第二部分：子 Agent 委派</h2>
+
+<p>AgentScope 的"多 Agent"不是独立 API，而是通过<strong>工具</strong>实现——主 Agent 调用 <code>agent_spawn</code> 工具创建子 Agent。
+子 Agent 有自己的会话和上下文，结果返回父 Agent。这解决了多 Agent 协作中最核心的问题：<strong>上下文膨胀</strong>。</p>
+
+<h3>三种声明方式</h3>
+
+<pre><code>// 方式一：工作区 spec 文件（推荐——项目特有、可版本控制）
+// 文件：workspace/subagents/reviewer.md
+// ---
+// description: 代码审查专家。当用户需要 review PR、检查代码规范时使用。
+// model: openai:gpt-4o-mini
+// tools: [read_file, grep_files]
+// ---
+// 你是一个专注代码评审的子 agent...
+
+// 方式二：编程式声明（动态参数、远程 agent）
+HarnessAgent.builder()
+    .name("orchestrator")
+    .model("dashscope:qwen-plus")
+    .subagent(SubagentDeclaration.builder()
+        .name("reviewer")
+        .description("代码审查专家")
+        .model("openai:gpt-4o-mini")
+        .tools(List.of("read_file", "grep_files"))
+        .workspaceMode(WorkspaceMode.ISOLATED)  // ISOLATED 或 SHARED
+        .steps(8)
+        .build())
+    .build();
+
+// 方式三：内置 general-purpose（不需要声明文件，永远可用）
+// 能力和主 agent 一致（相同的模型、工具），共享主工作区，适合"临时委派"</code></pre>
+
+<div class="callout warn">
+  <div class="callout-title">关键设计决策：ISOLATED vs SHARED</div>
+  <p><strong>ISOLATED</strong>（默认）：子 Agent 有独立工作区，按"父 sessionId × 用户"分桶，互不污染。适合代码审查、调研等重任务。
+  <strong>SHARED</strong>：子 Agent 直接用主工作区。适合输出需要父 Agent 立即读到的场景（如 general-purpose）。</p>
+</div>
+
+<h3>同步 vs 后台</h3>
+
+<pre><code>// 同步（默认 timeout=30s）：父 Agent 阻塞等待结果
+agent_spawn agent_id="reviewer" task="review 这次 PR"
+
+// 后台（timeout_seconds=0）：立即返回 task_id，完成后自动通知
+agent_spawn agent_id="researcher" task="调研 AI Agent 趋势" timeout_seconds=0
+
+// 不需要轮询！下次推理前，框架自动注入 system-reminder：
+// <system-reminder>
+// 后台任务已交付：task_id=xxx, agent=researcher, status=COMPLETED
+//   结果摘要：...
+// </system-reminder></code></pre>
+
+<h3>子 Agent 流式转发</h3>
+
+<p>父 Agent <code>streamEvents()</code> + 同步子 Agent 时，子 Agent 的中间事件<strong>实时流转发</strong>到父的事件流（带 <code>source</code> 标记区分父子）：</p>
+
+<pre><code>parent.streamEvents(new UserMessage("review PR #42"), ctx)
+    .doOnNext(event -> {
+        String src = event.getSource();         // null = 父事件, "main/reviewer" = 子事件
+        if (event.getType() == AgentEventType.TEXT_BLOCK_DELTA) {
+            System.out.print((src != null ? "[" + src + "] " : "") + delta.getDelta());
+        }
+    })
+    .blockLast();</code></pre>
+
+<h2>三框架可扩展性对比 —— 骨架篇收官</h2>
+
+<table>
+  <tr><th>能力</th><th>Spring AI 2.x</th><th>LangChain4j</th><th>AgentScope 2.x</th></tr>
+  <tr><td>拦截/切面</td><td>Advisors（拦截器链）</td><td>AgentListener（监听器）</td><td><strong>Middleware 五阶段管道</strong>（Onion + Transformer）</td></tr>
+  <tr><td>多 Agent 编排</td><td>5 种 Pattern — 代码级手写</td><td>agentic DSL — 声明式 Builder 链</td><td><strong>子 Agent 委派</strong> — 通过工具 spawn，Workspace 驱动</td></tr>
+  <tr><td>上下文共享</td><td>手动传参</td><td>AgenticScope 自动共享</td><td>RuntimeContext + AgentStateStore 持久化</td></tr>
+  <tr><td>可观测性</td><td>Micrometer 度量</td><td>AgentMonitor + HTML 报告</td><td>OtelTracingMiddleware + streamEvents + 流式转发</td></tr>
+  <tr><td>设计哲学</td><td>"融入 Spring 生态"</td><td>"接口即契约"</td><td>"生产就绪平台，能力叠加不改写循环"</td></tr>
+</table>
+
+<h2>骨架篇学习路线总结</h2>
+
+<pre><code>
+Phase 1 — 骨架篇 ✅ 完成
+
+Spring AI 2.x（第2-4课）:
+  ChatClient → @Tool → Advisors → Memory → 5 Patterns
+
+LangChain4j（第5-6课）:
+  AI Services → @Tool → @MemoryId → langchain4j-agentic DSL
+
+AgentScope Java 2.x（第7-8课）:
+  ReActAgent → HarnessAgent → Middleware → 子Agent委派
+
+Phase 2 → 专题篇（下一阶段）:
+  MCP、RAG、Structured Output、Streaming、Observability、Custom Advisor
+  — 每专题三方横向对比
+</code></pre>
+
+<h2>自检</h2>
+
+<div class="quiz" id="q1">
+  <div class="quiz-question">Q1: AgentScope 的 Middleware 有几个 hook 位置？</div>
+  <div class="quiz-option" data-answer="wrong">A. 3 个（onAgent, onTool, onComplete）</div>
+  <div class="quiz-option" data-answer="correct">B. 5 个（onAgent, onReasoning, onActing, onModelCall, onSystemPrompt）</div>
+  <div class="quiz-option" data-answer="wrong">C. 4 个（before, after, onError, onComplete）</div>
+  <div class="quiz-option" data-answer="wrong">D. 2 个（inbound, outbound）</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q2">
+  <div class="quiz-question">Q2: onSystemPrompt 属于哪种 Middleware 类型？</div>
+  <div class="quiz-option" data-answer="wrong">A. Onion（洋葱式，包裹内层）</div>
+  <div class="quiz-option" data-answer="wrong">B. Observer（观察式，只读不写）</div>
+  <div class="quiz-option" data-answer="correct">C. Transformer（变换式，串行接力）</div>
+  <div class="quiz-option" data-answer="wrong">D. Decorator（装饰式，增强内层）</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q3">
+  <div class="quiz-question">Q3: AgentScope 中子 Agent 后台任务完成后，父 Agent 如何获知结果？</div>
+  <div class="quiz-option" data-answer="wrong">A. 需要轮询 task_output 工具</div>
+  <div class="quiz-option" data-answer="wrong">B. 需要注册回调监听器</div>
+  <div class="quiz-option" data-answer="correct">C. 框架自动注入 system-reminder（无需轮询）</div>
+  <div class="quiz-option" data-answer="wrong">D. 子 Agent 直接向父 Agent 发送 WebSocket 消息</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q4">
+  <div class="quiz-question">Q4: 子 Agent 的 ISOLATED 工作区模式和 SHARED 模式的根本区别是什么？</div>
+  <div class="quiz-option" data-answer="wrong">A. ISOLATED 只能跑本地，SHARED 可跑远程</div>
+  <div class="quiz-option" data-answer="wrong">B. ISOLATED 不能用工具，SHARED 继承全部工具</div>
+  <div class="quiz-option" data-answer="correct">C. ISOLATED 有独立工作区（互不污染），SHARED 直接用主工作区</div>
+  <div class="quiz-option" data-answer="wrong">D. ISOLATED 只能同步执行，SHARED 可后台执行</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<script>
+document.querySelectorAll('.quiz-option').forEach(opt => {
+  opt.addEventListener('click', function() {
+    const quiz = this.parentElement;
+    quiz.querySelectorAll('.quiz-option').forEach(o => o.classList.remove('selected','correct','wrong'));
+    this.classList.add('selected');
+    const fb = quiz.querySelector('.quiz-feedback');
+    if (this.dataset.answer === 'correct') {
+      this.classList.add('correct');
+      fb.textContent = '✓ 正确！';
+      fb.className = 'quiz-feedback correct show';
+    } else {
+      this.classList.add('wrong');
+      fb.textContent = '✗ 再看看。';
+      fb.className = 'quiz-feedback wrong show';
+    }
+  });
+});
+</script>
+
+<h2>动手练习</h2>
+
+<div class="callout">
+  <p><strong>任务一</strong>：实现一个 <code>LoggingMiddleware</code>，在每次 <code>onAgent</code> 和 <code>onModelCall</code> 时打印当前 sessionId、输入消息数和耗时。</p>
+  <p><strong>任务二</strong>：定义两个子 Agent 的 workspace spec 文件：</p>
+  <ol>
+    <li><code>reviewer.md</code>：代码审查专家，只允许 read_file 和 grep_files 工具</li>
+    <li><code>researcher.md</code>：技术调研员，可用 search 和 web_fetch 工具</li>
+  </ol>
+  <p>让主 Agent 先用 researcher 调研某个技术方向，再用 reviewer 审查结果质量。</p>
+  <p><strong>验证标准</strong>：<code>streamEvents()</code> 中能区分父事件和子事件的 source 标记，LoggingMiddleware 输出的耗时数据合理。</p>
+</div>
+
+<div class="action-bar">
+  <span>⏱ 预计学习时间：20 分钟（含练习 8min）</span>
+  <span>📖 <a href="../reference/glossary.html">术语表</a></span>
+  <span>📄 <a href="https://java.agentscope.io/v2/zh/docs/building-blocks/middleware.html" target="_blank">Middleware 文档</a></span>
+  <span>📄 <a href="https://java.agentscope.io/v2/zh/docs/harness/subagent.html" target="_blank">子 Agent 文档</a></span>
+</div>
+
+<div class="nav">
+  <a href="0007-agentscope-reactor-harness.html">← 第7课：ReActAgent & HarnessAgent</a>
+  <a>骨架篇完成！→ 下一阶段：MCP 专题（Phase 2）</a>
+</div>
+
+<footer>
+  <p>LLM Agent 开发课程 · 第8课 · 骨架篇收官 · 有问题随时问我</p>
+  <p>基于 AgentScope Java 2.x 官方 Middleware 与 Subagent 文档</p>
+</footer>
+
+</body>
+</html>
