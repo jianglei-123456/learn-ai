@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第3课：Advisors & Chat Memory —— 让 Agent 拥有记忆</title>
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+
+<h1>第3课：Advisors & Chat Memory —— 让 Agent 拥有记忆</h1>
+
+<p>
+  第二课的 Agent 能调用工具，但它有一个致命缺陷——<strong>每次对话都是全新的</strong>。你告诉它名字，下一轮它就不会记得。
+  这节课用 Spring AI 的 Advisors 和 Chat Memory 解决这个问题。
+</p>
+
+<h2>LLM 是无状态的</h2>
+
+<p>这是理解 Agent 记忆的起点。LLM API <strong>本质上没有"会话"概念</strong>——每次请求都是独立的。要让模型"记住"之前聊过什么，你必须把对话历史塞进每次请求里。</p>
+
+<div class="callout info">
+  <div class="callout-title">Chat Memory vs Chat History</div>
+  <p><strong>Chat History</strong> 是完整对话记录（审核、分析用）；<strong>Chat Memory</strong> 是模型在当前对话中需要的上下文（智能体运行时用）。Spring AI 的 <code>ChatMemory</code> 管理的是后者。</p>
+</div>
+
+<h2>Advisors：Spring AI 的拦截器链</h2>
+
+<p>在 Spring AI 中，记忆是通过 <strong>Advisor（顾问）</strong> 来实现的。Advisor 本质上是一个<strong>拦截器链</strong>——在请求发往模型之前和之后插入自定义逻辑。</p>
+
+<pre><code>// Advisors 的执行像堆栈：
+// 请求方向：Advisor1 → Advisor2 → ... → ChatModel
+// 响应方向：ChatModel → ... → Advisor2 → Advisor1
+
+ChatClient chatClient = ChatClient.builder(chatModel)
+    .defaultAdvisors(
+        MessageChatMemoryAdvisor.builder(chatMemory).build(),  // 先执行
+        new SimpleLoggerAdvisor()                               // 后执行
+    )
+    .build();</code></pre>
+
+<div class="callout warn">
+  <div class="callout-title">Order 控制执行顺序</div>
+  <p>Order 值<strong>越小越先执行</strong>（Highest Precedence = Integer.MIN_VALUE 最先）。<code>MessageChatMemoryAdvisor</code> 的默认 order 是 0，<code>ToolCallingAdvisor</code> 是 HIGHEST_PRECEDENCE + 300。记忆注入应该在工具调用之前还是之后？取决于你的设计——通常记忆先注入，工具调用在记忆的上下文中进行。</p>
+</div>
+
+<h2>三步让 Agent 拥有记忆</h2>
+
+<h3>第1步：配置 ChatMemory</h3>
+
+<p>默认情况下 Spring AI 自动配置了一个 <code>InMemoryChatMemoryRepository</code> + <code>MessageWindowChatMemory</code>，开箱即用：</p>
+
+<pre><code>@Autowired
+ChatMemory chatMemory;  // 自动注入，无需额外配置</code></pre>
+
+<p>如果需要自定义窗口大小：</p>
+
+<pre><code>@Bean
+ChatMemory chatMemory() {
+    return MessageWindowChatMemory.builder()
+        .maxMessages(20)   // 只保留最近 20 条消息（默认也是 20）
+        .build();
+}</code></pre>
+
+<div class="callout info">
+  <div class="callout-title">MessageWindowChatMemory 的智能驱逐</div>
+  <p>当消息数超过上限时，它按<strong>完整的 turn</strong>（一轮对话）驱逐旧消息，不会在对话中间截断。一个 turn 从 UserMessage 开始，到下一个 UserMessage 之前结束——包含了该轮的所有 AssistantMessage 和 ToolResponseMessage。</p>
+</div>
+
+<h3>第2步：注册 MessageChatMemoryAdvisor</h3>
+
+<pre><code>ChatClient chatClient = ChatClient.builder(chatModel)
+    .defaultAdvisors(
+        MessageChatMemoryAdvisor.builder(chatMemory).build()
+    )
+    .build();</code></pre>
+
+<h3>第3步：每次调用时传入 conversationId</h3>
+
+<pre><code>String conversationId = "user-123-session-abc";
+
+// 第一轮：Agent 还不知道用户名字
+String response1 = chatClient.prompt()
+    .user("我叫张三，是一名 Java 工程师")
+    .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
+    .call()
+    .content();
+// → "你好张三！作为 Java 工程师..."
+
+// 第二轮：Agent 记得上一轮的信息
+String response2 = chatClient.prompt()
+    .user("我叫什么名字？我的职业是什么？")
+    .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
+    .call()
+    .content();
+// → "你叫张三，是一名 Java 工程师。"  ← 有记忆了！</code></pre>
+
+<div class="callout warn">
+  <div class="callout-title">必须传 conversationId</div>
+  <p><code>ChatMemory.CONVERSATION_ID</code> 是<strong>必需参数</strong>，不传会抛出 <code>IllegalArgumentException</code>。没有默认值——设计上就是要你显式管理会话。</p>
+</div>
+
+<h2>完整的"有记忆 Agent"示例</h2>
+
+<p>整合第2课的工具调用 + 本课的记忆管理：</p>
+
+<pre><code>@Service
+class MemoryAgent {
+    private final ChatClient chatClient;
+    private final ChatMemory chatMemory;
+
+    MemoryAgent(ChatClient.Builder builder, ChatMemory chatMemory) {
+        this.chatMemory = chatMemory;
+        this.chatClient = builder
+            .defaultAdvisors(
+                MessageChatMemoryAdvisor.builder(chatMemory).build()
+            )
+            .build();
+    }
+
+    String chat(String sessionId, String userMessage) {
+        return chatClient.prompt()
+            .user(userMessage)
+            .tools(new DateTimeTools())  // 工具也在
+            .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, sessionId))
+            .call()
+            .content();
+    }
+}</code></pre>
+
+<p>现在这个 Agent <strong>既能调用工具，又能记住对话历史</strong>——这是 Agent 两个最基本的能力。</p>
+
+<h2>生产级存储选型</h2>
+
+<table>
+  <tr><th>存储</th><th>适用场景</th><th>依赖</th></tr>
+  <tr><td>InMemory</td><td>开发/测试/原型（重启即丢失）</td><td>无（默认）</td></tr>
+  <tr><td>JDBC</td><td>中小规模，已有关系型数据库</td><td>spring-ai-starter-model-chat-memory-repository-jdbc</td></tr>
+  <tr><td>Redis</td><td>高并发低延迟，支持 TTL + 高级查询</td><td>spring-ai-starter-model-chat-memory-repository-redis</td></tr>
+  <tr><td>MongoDB</td><td>文档型场景，灵活 schema</td><td>spring-ai-starter-model-chat-memory-repository-mongodb</td></tr>
+  <tr><td>Cassandra</td><td>大规模、高可用、需治理审计</td><td>spring-ai-starter-model-chat-memory-repository-cassandra</td></tr>
+  <tr><td>Neo4j</td><td>图关系场景（对话关联分析）</td><td>spring-ai-starter-model-chat-memory-repository-neo4j</td></tr>
+</table>
+
+<div class="callout warn">
+  <div class="callout-title">重要限制</div>
+  <p>当前版本中，<strong>工具调用的中间消息不支持持久化</strong>（JDBC/Mongo/Cassandra 会静默过滤掉 ToolResponseMessage）。如果你需要完整持久化含工具调用的对话，考虑使用 <a href="https://spring-ai-community.github.io/spring-ai-session/latest/">Spring AI Session</a> 项目。</p>
+</div>
+
+<h2>其他内置 Advisor</h2>
+
+<table>
+  <tr><th>Advisor</th><th>功能</th><th>关键词</th></tr>
+  <tr><td>MessageChatMemoryAdvisor</td><td>对话记忆（本课）</td><td>以消息列表形式注入</td></tr>
+  <tr><td>VectorStoreChatMemoryAdvisor</td><td>用 VectorStore 做长期记忆</td><td>以纯文本形式注入系统提示</td></tr>
+  <tr><td>QuestionAnswerAdvisor</td><td>Naive RAG 检索</td><td>把相关文档注入 prompt</td></tr>
+  <tr><td>RetrievalAugmentationAdvisor</td><td>模块化 RAG</td><td>可定制的多步检索流程</td></tr>
+  <tr><td>ReReadingAdvisor</td><td>增强推理（Re2 技术）</td><td>"Read the question again..."</td></tr>
+  <tr><td>SafeGuardAdvisor</td><td>内容安全</td><td>拦截有害输出</td></tr>
+  <tr><td>SimpleLoggerAdvisor</td><td>调试日志</td><td>记录请求/响应</td></tr>
+</table>
+
+<h2>动手实践</h2>
+
+<p>把第2课的天气 Agent 升级为"有记忆版"：</p>
+<ol>
+  <li>注入 <code>ChatMemory</code> + 注册 <code>MessageChatMemoryAdvisor</code></li>
+  <li>添加一个 <strong>setUserPreference</strong> 工具（"我喜欢晴天/雨天" → 存到内存 Map）</li>
+  <li>对话测试："北京天气怎么样？" → "我喜欢晴天" → "那北京适合我吗？"——Agent 应该记得偏好并给出个性化建议</li>
+</ol>
+
+<h2>自检</h2>
+
+<div class="quiz" id="q1">
+  <div class="quiz-question">Q1: MessageChatMemoryAdvisor 注册后，每次请求必须传入什么参数？</div>
+  <div class="quiz-option" data-answer="wrong">A. ChatMemory.CONTEXT_SIZE</div>
+  <div class="quiz-option" data-answer="wrong">B. ChatMemory.USER_ID</div>
+  <div class="quiz-option" data-answer="correct">C. ChatMemory.CONVERSATION_ID</div>
+  <div class="quiz-option" data-answer="wrong">D. ChatMemory.TIMESTAMP</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q2">
+  <div class="quiz-question">Q2: Advisors 链的执行顺序是怎样的？</div>
+  <div class="quiz-option" data-answer="correct">A. Order 值越小越先执行，像堆栈（先进后出处理响应）</div>
+  <div class="quiz-option" data-answer="wrong">B. Order 值越大越先执行</div>
+  <div class="quiz-option" data-answer="wrong">C. 按注册顺序线性执行</div>
+  <div class="quiz-option" data-answer="wrong">D. 随机顺序</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q3">
+  <div class="quiz-question">Q3: MessageWindowChatMemory 驱逐消息的策略是什么？</div>
+  <div class="quiz-option" data-answer="wrong">A. 按时间戳，最旧的先删</div>
+  <div class="quiz-option" data-answer="wrong">B. 按 Token 数量截断</div>
+  <div class="quiz-option" data-answer="correct">C. 按完整 turn 驱逐，不会在对话中间截断</div>
+  <div class="quiz-option" data-answer="wrong">D. 随机删除旧消息</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<script>
+document.querySelectorAll('.quiz-option').forEach(opt => {
+  opt.addEventListener('click', function() {
+    const quiz = this.parentElement;
+    quiz.querySelectorAll('.quiz-option').forEach(o => o.classList.remove('selected','correct','wrong'));
+    this.classList.add('selected');
+    const fb = quiz.querySelector('.quiz-feedback');
+    if (this.dataset.answer === 'correct') {
+      this.classList.add('correct');
+      fb.textContent = '✓ 正确！';
+      fb.className = 'quiz-feedback correct show';
+    } else {
+      this.classList.add('wrong');
+      fb.textContent = '✗ 再看看上面。';
+      fb.className = 'quiz-feedback wrong show';
+    }
+  });
+});
+</script>
+
+<div class="action-bar">
+  <span>⏱ 预计学习时间：15 分钟（含练习 5min）</span>
+  <span>📖 <a href="../reference/glossary.html">术语表</a></span>
+  <span>📄 <a href="https://docs.spring.io/spring-ai/reference/api/advisors.html">Advisors API 文档</a></span>
+  <span>📄 <a href="https://docs.spring.io/spring-ai/reference/api/chat-memory.html">Chat Memory 文档</a></span>
+</div>
+
+<div class="nav">
+  <a href="0002-spring-ai-hello-agent.html">← 第2课：Spring AI 第一个 Agent</a>
+  <a href="0004-spring-ai-effective-agent-patterns.html">下一课：五种 Agent 模式实现 →</a>
+</div>
+
+<footer>
+  <p>LLM Agent 开发课程 · 第3课 · 有问题随时问我</p>
+  <p>基于 Spring AI 2.0.0 官方 Advisors & Chat Memory 文档</p>
+</footer>
+
+</body>
+</html>

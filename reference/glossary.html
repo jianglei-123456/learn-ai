@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LLM Agent 术语表</title>
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+
+<h1>LLM Agent 术语表</h1>
+
+<p>覆盖 Spring AI、LangChain4j、AgentScope Java 三个框架的共用核心概念。定义在所有课程中保持一致。</p>
+
+<h2>核心概念</h2>
+
+<h3>Agent / 智能体</h3>
+<p>一个能自主决策、调用工具、执行多步任务的大语言模型（LLM）驱动系统。按 <strong>推理 → 行动 → 观察</strong> 循环（ReAct 范式）完成任务。</p>
+
+<h3>Agentic System / 智能体系统</h3>
+<p>Anthropic 定义的两类系统：（1）<strong>Workflow</strong>——LLM 和工具通过预定义代码路径编排；（2）<strong>Agent</strong>——LLM 动态决定流程和工具使用。实践中 Workflow 提供更好的可预测性。</p>
+
+<h3>Tool Calling / Function Calling / 工具调用</h3>
+<p>让 LLM 调用外部函数/API 的机制。LLM 输出结构化的工具调用请求（含工具名和参数），应用执行工具后将结果返回 LLM。</p>
+
+<h3>MCP (Model Context Protocol)</h3>
+<p>Anthropic 提出的开放协议，标准化 LLM 与外部工具/数据源的连接。三个框架均支持 MCP Client 和 Server。</p>
+
+<h3>ReAct (Reasoning + Acting)</h3>
+<p>推理和行动交织的 Agent 范式。LLM 每步输出 <strong>Thought</strong>，决定下一步 <strong>Action</strong>，观察结果后循环，最终输出 <strong>Answer</strong>。</p>
+
+<h3>Chat Memory / 对话记忆</h3>
+<p>存储对话历史以支持多轮交互。常见策略：<strong>Message Window</strong>（保留最近 N 条）、<strong>Token Window</strong>（保留最近 N 个 token）、<strong>Summarization</strong>（摘要旧对话）。</p>
+
+<h3>RAG (Retrieval Augmented Generation)</h3>
+<p>检索增强生成。将用户查询与外部知识库中"相似"文档拼接后送入 LLM。核心流程：<strong>索引 → 检索 → 生成</strong>。</p>
+
+<h3>Embeddings / 向量嵌入</h3>
+<p>将文本/图像转为浮点数数组（向量），衡量语义相似性。RAG 中用于检索相关文档。</p>
+
+<h3>Vector Store / 向量数据库</h3>
+<p>存储和检索向量嵌入的数据库（PGVector、Pinecone、Milvus、Chroma 等）。三个框架均提供统一 API。</p>
+
+<h3>Structured Output / 结构化输出</h3>
+<p>让 LLM 输出符合预设 schema 的 JSON/对象。Spring AI 通过 <code>.entity(POJO.class)</code> 实现，LangChain4j 通过 AI Services 返回类型自动映射。</p>
+
+<h3>Advisor (Spring AI)</h3>
+<p>Spring AI 2.x 的 Advisor API 封装可复用的 AI 模式（RAG、Chat Memory、日志等），在请求发送前后对数据转换。类似拦截器链模式。</p>
+
+<h3>AI Service (LangChain4j)</h3>
+<p>LangChain4j 高层抽象，通过声明 Java 接口定义 LLM 交互。框架自动处理工具调用、记忆管理、输出解析。</p>
+
+<h3>AgenticScope (LangChain4j)</h3>
+<p>langchain4j-agentic 核心概念。Agent 间共享的键值对上下文（"黑板"），每个 Agent 从中读取输入并将结果写入。工作流通过 AgenticScope 自动传递数据，替代手动传参或 ThreadLocal。</p>
+
+<h3>AgentMonitor (LangChain4j)</h3>
+<p>langchain4j-agentic 内置可观测性组件。自动记录所有 Agent 调用的树状结构（名称、耗时、Token 数、输入输出），并可生成可视化 HTML 报告。支持最大保留会话数限制。</p>
+
+<h3>@Agent (LangChain4j)</h3>
+<p>langchain4j-agentic 注解。将普通 AI Service 升级为可编排 Agent，关键属性：<code>outputKey</code>（输出写入哪个共享变量）、<code>description</code>（让其他 Agent 了解此 Agent 的能力）。</p>
+
+<h3>UntypedAgent (LangChain4j)</h3>
+<p>langchain4j-agentic 中无类型接口的 Agent，通过 <code>invoke(Map&lt;String, Object&gt;)</code> 调用。适用于动态输入或不想定义接口的场景。</p>
+
+<h3>ChatClient (Spring AI) / ChatModel (LangChain4j)</h3>
+<p>与 LLM 通信的核心 API。Spring AI 用 <code>ChatClient</code>（流式 API），LangChain4j 用 <code>ChatModel</code> 接口（底层）或 AI Service（高层）。</p>
+
+<h2>AgentScope Java 2.x 特有概念</h2>
+
+<h3>HarnessAgent</h3>
+<p>AgentScope 2.x 的推荐入口，封装了工作区、长期记忆、会话持久化、子 agent、沙箱、dialog 压缩等工程能力。是"生产就绪"的 Agent 构建器。</p>
+
+<h3>ReActAgent</h3>
+<p>AgentScope 核心层的裸 Agent 实现，提供纯 ReAct 循环。需要更多工程支持时使用 HarnessAgent。</p>
+
+<h3>Workspace / 工作区</h3>
+<p>AgentScope 的核心工程概念。磁盘上的目录树，包含 <code>AGENTS.md</code>（人格定义）、<code>MEMORY.md</code>（长期记忆）、<code>skills/</code>（技能沉淀）、<code>sessions/</code>（对话日志）等。每轮自动注入 system prompt。</p>
+
+<h3>Toolkit (AgentScope)</h3>
+<p>AgentScope 的工具管理器。集中注册带 <code>@Tool</code> 注解的工具类、MCP 客户端、技能和工具组。与 Spring AI / LangChain4j 的分散注册（<code>.tools(obj)</code>）不同，AgentScope 通过 Toolkit 集中管理所有工具。</p>
+
+<h3>RuntimeContext (AgentScope)</h3>
+<p>AgentScope 的 per-call 元数据容器。承载 <code>userId</code> / <code>sessionId</code>（驱动状态隔离）、字符串属性和类型化属性（供 tool/middleware 注入使用）。调用结束后自动解绑，不进持久化。</p>
+
+<h3>Compaction / 对话压缩</h3>
+<p>当对话超过阈值后自动压缩上下文：保留关键信息（目标、状态、关键发现），提炼长期事实到 <code>MEMORY.md</code>，落地到 <code>memory/YYYY-MM-DD.md</code>。</p>
+
+<h3>Middleware / 中间件</h3>
+<p>AgentScope 2.x 的五阶段管道：<code>onAgent</code> → <code>onReasoning</code> → <code>onActing</code> → <code>onModelCall</code> → <code>onSystemPrompt</code>。每个关注点各居其层，替代 v1 的扁平 hook。</p>
+
+<h3>HITL (Human-in-the-Loop)</h3>
+<p>人机协同机制。Agent 在执行敏感操作前暂停并等待人工审批，或在特定节点将执行交给外部系统。</p>
+
+<h2>多 Agent 模式</h2>
+
+<h3>Chain Workflow / 链式工作流</h3>
+<p>复杂任务拆分为有序步骤，前一步输出作为后一步输入。</p>
+
+<h3>Parallelization / 并行化</h3>
+<p>多个 LLM 同时处理独立子任务，结果由程序聚合。</p>
+
+<h3>Routing / 路由</h3>
+<p>LLM 对输入分类，分发给不同的专用处理器。</p>
+
+<h3>Orchestrator-Workers / 编排器-工作器</h3>
+<p>一个编排器 LLM 动态拆分任务并分配给多个工作器 LLM。</p>
+
+<h3>Evaluator-Optimizer / 评估器-优化器</h3>
+<p>一个 LLM 生成，另一个 LLM 评估并反馈，循环迭代改进。</p>
+
+<h3>Supervisor (AgentScope)</h3>
+<p>AgentScope 多智能体模式：一个 supervisor Agent 协调多个子 Agent 的分工与交接。</p>
+
+<h3>Handoffs (AgentScope)</h3>
+<p>AgentScope 多智能体模式：Agent 之间显式移交控制权和上下文，实现无缝任务交接。</p>
+
+<h3>Multi-Agent Debate (AgentScope)</h3>
+<p>多智能体辩论模式：多个 Agent 对同一问题进行辩论，通过多视角碰撞提升答案质量。</p>
+
+</body>
+</html>

@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第2课：Spring AI 2.x —— 创建第一个 Agent</title>
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+
+<h1>第2课：Spring AI 2.x —— 创建第一个 Agent</h1>
+
+<p>
+  在这一课，你将用 Spring AI 2.x 搭建第一个真正能调用工具的 Agent。
+  从零开始：Maven 依赖 → ChatClient → @Tool → 完整的工具调用闭环。
+</p>
+
+<h2>前置知识</h2>
+<p>你已经知道 Spring Boot 项目的基本结构（pom.xml、@SpringBootApplication、application.properties）。本课基于 Spring Boot 4.x + Spring AI 2.0.0。</p>
+
+<h2>第一步：Maven 依赖</h2>
+
+<p>在 pom.xml 中添加 Spring AI BOM 和一个模型 starter。这里以 OpenAI 为例（换成其他模型同理）：</p>
+
+<pre><code>&lt;dependencyManagement&gt;
+    &lt;dependencies&gt;
+        &lt;dependency&gt;
+            &lt;groupId&gt;org.springframework.ai&lt;/groupId&gt;
+            &lt;artifactId&gt;spring-ai-bom&lt;/artifactId&gt;
+            &lt;version&gt;2.0.0&lt;/version&gt;
+            &lt;type&gt;pom&lt;/type&gt;
+            &lt;scope&gt;import&lt;/scope&gt;
+        &lt;/dependency&gt;
+    &lt;/dependencies&gt;
+&lt;/dependencyManagement&gt;
+
+&lt;dependencies&gt;
+    &lt;!-- OpenAI Chat Model Starter --&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.ai&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-ai-starter-model-openai&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+&lt;/dependencies&gt;</code></pre>
+
+<div class="callout info">
+  <div class="callout-title">支持的模型</div>
+  <p>Spring AI 2.x 内置支持 15+ 模型提供商：OpenAI、Anthropic、Azure OpenAI、DeepSeek、Google GenAI、Groq、Mistral AI、MiniMax、NVIDIA、Ollama、Perplexity AI、OCI GenAI 等。只需换一个 starter 依赖即可无缝切换。</p>
+</div>
+
+<h2>第二步：配置 API Key</h2>
+
+<pre><code># application.properties
+spring.ai.openai.api-key=${OPENAI_API_KEY}
+spring.ai.openai.chat.options.model=gpt-4</code></pre>
+
+<div class="callout tip">
+  <div class="callout-title">最佳实践</div>
+  <p>永远不要把 API Key 硬编码在配置文件中。用环境变量 <code>OPENAI_API_KEY</code> 并通过 <code>${...}</code> 引用。</p>
+</div>
+
+<h2>第三步：最简单的 ChatClient</h2>
+
+<p>启动类中直接试一下：</p>
+
+<pre><code>@SpringBootApplication
+public class Application implements CommandLineRunner {
+
+    @Autowired
+    private ChatClient.Builder chatClientBuilder;
+
+    public static void main(String[] args) {
+        SpringApplication.run(Application.class, args);
+    }
+
+    @Override
+    public void run(String... args) {
+        ChatClient chatClient = chatClientBuilder.build();
+        String response = chatClient.prompt()
+                .user("用一句话介绍什么是 ReAct Agent")
+                .call()
+                .content();
+        System.out.println(response);
+    }
+}</code></pre>
+
+<p>运行它——你应该看到 AI 返回了 ReAct Agent 的解释。</p>
+
+<div class="callout info">
+  <div class="callout-title">ChatClient 的关键方法</div>
+  <ul>
+    <li><code>.user(String)</code> 设置用户消息</li>
+    <li><code>.system(String)</code> 设置系统提示词</li>
+    <li><code>.call()</code> 发起同步调用</li>
+    <li><code>.stream()</code> 发起流式调用（返回 <code>Flux&lt;String&gt;</code>）</li>
+    <li><code>.entity(POJO.class)</code> 返回类型安全的 Java 对象</li>
+    <li><code>.tools(Object...)</code> 注册工具（关键！）</li>
+  </ul>
+</div>
+
+<h2>第四步：定义你的第一个 @Tool</h2>
+
+<p>现在来写一个"能知道当前时间"的 Agent。模型本身不知道现在几点——需要工具给它能力：</p>
+
+<pre><code>import org.springframework.ai.tool.annotation.Tool;
+import org.springframework.context.i18n.LocaleContextHolder;
+import java.time.LocalDateTime;
+
+class DateTimeTools {
+
+    @Tool(description = "获取用户时区的当前日期和时间")
+    String getCurrentDateTime() {
+        return LocalDateTime.now()
+            .atZone(LocaleContextHolder.getTimeZone().toZoneId())
+            .toString();
+    }
+
+    @Tool(description = "为用户设置一个闹钟，time 参数为 ISO-8601 格式时间字符串")
+    void setAlarm(@ToolParam(description = "ISO-8601 格式的时间") String time) {
+        LocalDateTime alarmTime = LocalDateTime.parse(time, DateTimeFormatter.ISO_DATE_TIME);
+        System.out.println("⏰ 闹钟已设置为 " + alarmTime);
+    }
+}</code></pre>
+
+<p>两个注解：</p>
+<ul>
+  <li><code>@Tool(description = "...")</code> —— <strong>description 极其重要</strong>，它是模型决定"何时用这个工具"的唯一依据</li>
+  <li><code>@ToolParam(description = "...")</code> —— 告诉模型参数应该长什么样</li>
+</ul>
+
+<h2>第五步：把工具交给 ChatClient</h2>
+
+<p>将上面定义的工具实例传给 <code>.tools()</code>，ChatClient 会自动处理整个工具调用闭环：</p>
+
+<pre><code>ChatClient chatClient = chatClientBuilder.build();
+
+// 不带工具：模型无法回答
+String response = chatClient.prompt()
+        .user("明天是星期几？")
+        .call()
+        .content();
+// → "I don't know the current date, please tell me..."
+
+// 带工具：模型自动调用 getCurrentDateTime()
+response = chatClient.prompt()
+        .user("明天是星期几？")
+        .tools(new DateTimeTools())    // ← 关键！
+        .call()
+        .content();
+// → "明天是星期三。"</code></pre>
+
+<h2>发生了什么？工具调用的完整流程</h2>
+
+<p>这个看似简单的 <code>.tools(new DateTimeTools())</code> 背后，ChatClient 内部自动注册了 <code>ToolCallingAdvisor</code>，它做了 6 件事：</p>
+
+<ol>
+  <li>ChatClient 将工具定义（名称 + 描述 + 参数 schema）和用户消息一起发给模型</li>
+  <li>模型判断"我需要知道当前时间"，返回一个 tool call 请求</li>
+  <li>ToolCallingAdvisor 拦截这个请求，调用 <code>getCurrentDateTime()</code></li>
+  <li>获取执行结果（如 "2025-07-20T14:30:00+08:00"）</li>
+  <li>将工具结果作为新的上下文发回模型</li>
+  <li>模型结合工具结果，生成最终的自然语言回答</li>
+</ol>
+
+<div class="callout warn">
+  <div class="callout-title">重要安全性说明</div>
+  <p>模型<strong>从不直接访问</strong>你的工具代码或数据。它只能"请求"工具被调用。实际执行和结果返回完全由你的应用程序控制。这意味着你可以安全地提供数据库查询、API 调用等工具——模型只看得到工具的描述和参数 schema。</p>
+</div>
+
+<h2>第六步：让一个 Agent 调用多个工具</h2>
+
+<p>假设你问："帮我设置一个 10 分钟后的闹钟"。模型需要<strong>先</strong>知道当前时间（getCurrentDateTime），<strong>再</strong>计算 10 分钟后是什么时间（模型自己思考），<strong>最后</strong>调用 setAlarm。这一切 Spring AI 自动编排：</p>
+
+<pre><code>String response = chatClient.prompt()
+        .user("Can you set an alarm 10 minutes from now?")
+        .tools(new DateTimeTools())     // 两个工具都可用
+        .call()
+        .content();
+
+System.out.println(response);
+// 控制台输出：⏰ 闹钟已设置为 2025-07-20T14:40:00
+// AI 回复："I've set an alarm for 14:40."</code></pre>
+
+<p>模型决定调用顺序，你的程序负责执行。这就是 Agent 的核心能力——<strong>推理 + 工具调用</strong>的闭环。</p>
+
+<h2>Advisors：Spring AI 的"中间件"</h2>
+
+<p><code>ToolCallingAdvisor</code> 只是众多 Advisor 之一。Advisor 是 Spring AI 的核心设计模式——在请求发往模型前后插入可复用的处理逻辑：</p>
+
+<table>
+  <tr><th>Advisor</th><th>用途</th></tr>
+  <tr><td><code>ToolCallingAdvisor</code></td><td>自动执行工具调用闭环（默认注册）</td></tr>
+  <tr><td><code>MessageChatMemoryAdvisor</code></td><td>自动管理对话历史（Chat Memory）</td></tr>
+  <tr><td><code>QuestionAnswerAdvisor</code></td><td>RAG 检索增强生成</td></tr>
+  <tr><td><code>SimpleLoggerAdvisor</code></td><td>记录请求/响应日志</td></tr>
+  <tr><td><code>StructuredOutputValidationAdvisor</code></td><td>验证输出是否符合 schema 并自动重试</td></tr>
+</table>
+
+<p>Advisor 链按注册顺序执行。后面的课程会深入每个 Advisor。</p>
+
+<h2>动手实践</h2>
+
+<p>创建一个"天气助手 Agent"——它应该能回答"北京今天天气怎么样？"这类问题。你需要的工种：</p>
+
+<ol>
+  <li>一个 <code>getWeather(String city)</code> 工具——可以从一个静态的 <code>Map</code> 中模拟查天气数据</li>
+  <li>一个 <code>getCurrentDateTime()</code> 工具——判断查询的是"今天"还是"明天"</li>
+  <li>用 <code>ChatClient</code> 把两个工具组合起来</li>
+</ol>
+
+<p>参考骨架：</p>
+
+<pre><code>class WeatherTools {
+    private static final Map&lt;String, String&gt; WEATHER = Map.of(
+        "北京", "晴天，28°C，湿度 45%",
+        "上海", "多云，26°C，湿度 65%",
+        "广州", "雷阵雨，31°C，湿度 80%"
+    );
+
+    @Tool(description = "获取指定城市的天气信息，参数 city 为城市名（如 北京）")
+    String getWeather(String city) {
+        return WEATHER.getOrDefault(city, "未找到该城市天气数据");
+    }
+
+    @Tool(description = "获取当前日期和时间")
+    String getCurrentDateTime() { /* 同上 */ }
+}</code></pre>
+
+<p>然后试试这些 prompt：</p>
+<ul>
+  <li>"北京今天天气怎么样？"</li>
+  <li>"上海和广州哪个更适合周末出游？"——模型需要调两次 getWeather + 推理</li>
+</ul>
+
+<h2>自检</h2>
+
+<div class="quiz" id="q1">
+  <div class="quiz-question">Q1: 在 Spring AI 2.x 中，哪个组件自动处理工具调用的完整闭环？</div>
+  <div class="quiz-option" data-answer="wrong">A. ChatClient</div>
+  <div class="quiz-option" data-answer="wrong">B. ChatModel</div>
+  <div class="quiz-option" data-answer="correct">C. ToolCallingAdvisor</div>
+  <div class="quiz-option" data-answer="wrong">D. ToolCallbackProvider</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q2">
+  <div class="quiz-question">Q2: @Tool 注解的 description 属性为什么至关重要？</div>
+  <div class="quiz-option" data-answer="correct">A. 这是模型判断何时该用这个工具的唯一依据</div>
+  <div class="quiz-option" data-answer="wrong">B. 仅用于生成 API 文档</div>
+  <div class="quiz-option" data-answer="wrong">C. 用于在日志中区分不同工具</div>
+  <div class="quiz-option" data-answer="wrong">D. 用于编译时检查工具签名</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q3">
+  <div class="quiz-question">Q3: ChatClient 的 tools() 方法可以接受什么类型的参数？</div>
+  <div class="quiz-option" data-answer="wrong">A. 仅 ToolCallback 实例</div>
+  <div class="quiz-option" data-answer="wrong">B. 仅 String 类型的工具名</div>
+  <div class="quiz-option" data-answer="correct">C. @Tool 注解的 POJO、ToolCallback、ToolCallbackProvider 均可</div>
+  <div class="quiz-option" data-answer="wrong">D. 仅 Function 接口的实现</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<script>
+document.querySelectorAll('.quiz-option').forEach(opt => {
+  opt.addEventListener('click', function() {
+    const quiz = this.parentElement;
+    quiz.querySelectorAll('.quiz-option').forEach(o => o.classList.remove('selected','correct','wrong'));
+    this.classList.add('selected');
+    const fb = quiz.querySelector('.quiz-feedback');
+    if (this.dataset.answer === 'correct') {
+      this.classList.add('correct');
+      fb.textContent = '✓ 正确！';
+      fb.className = 'quiz-feedback correct show';
+    } else {
+      this.classList.add('wrong');
+      fb.textContent = '✗ 再看看文档。';
+      fb.className = 'quiz-feedback wrong show';
+    }
+  });
+});
+</script>
+
+<div class="action-bar">
+  <span>⏱ 预计学习时间：18 分钟（含练习 8min）</span>
+  <span>📖 <a href="../reference/glossary.html">术语表</a></span>
+  <span>📄 <a href="https://docs.spring.io/spring-ai/reference/api/tools.html" target="_blank">Spring AI Tool Calling 文档</a></span>
+  <span>📄 <a href="https://docs.spring.io/spring-ai/reference/api/chatclient.html" target="_blank">ChatClient API 文档</a></span>
+</div>
+
+<div class="nav">
+  <a href="0001-agent-frameworks-overview.html">← 第1课：三大框架全景对比</a>
+  <a href="0003-spring-ai-advisors-memory.html">下一课：Advisors & Chat Memory →</a>
+</div>
+
+<footer>
+  <p>LLM Agent 开发课程 · 第2课 · 有问题随时问我</p>
+  <p>代码示例基于 Spring AI 2.0.0 官方文档</p>
+</footer>
+
+</body>
+</html>

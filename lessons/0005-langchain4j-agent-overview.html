@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第5课：LangChain4j —— 声明式接口 vs Builder 模式</title>
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+
+<h1>第5课：LangChain4j —— 声明式接口 vs Builder 模式</h1>
+
+<p>
+  从 Spring AI 切换到 LangChain4j，最大的认知转变是什么？Spring AI 用 <strong>Builder + 注解</strong>构建 Agent，LangChain4j 用<strong>声明式接口</strong>。
+  两种哲学各有优劣——这课让你彻底理解它们的差异。
+</p>
+
+<h2>核心差异速览</h2>
+
+<table>
+  <tr><th>维度</th><th>Spring AI 2.x</th><th>LangChain4j</th></tr>
+  <tr><td>定义 Agent</td><td><code>ChatClient.builder()...</code> Builder 链</td><td><code>interface Assistant { ... }</code> 声明接口</td></tr>
+  <tr><td>工具注册</td><td><code>.tools(new MyTools())</code></td><td><code>.tools(new MyTools())</code> 或 <code>AiServices.create()</code></td></tr>
+  <tr><td>记忆管理</td><td><code>MessageChatMemoryAdvisor</code></td><td><code>ChatMemoryProvider</code> 或 <code>.chatMemory()</code></td></tr>
+  <tr><td>系统提示</td><td><code>.defaultSystem("...")</code> Builder 链</td><td><code>@SystemMessage("...")</code> 注解</td></tr>
+  <tr><td>多 Agent 编排</td><td>代码级 5 种 Pattern</td><td><code>langchain4j-agentic</code> 模块 DSL</td></tr>
+  <tr><td>代理方式</td><td>无（直接调用 ChatClient）</td><td>JDK Proxy 动态代理</td></tr>
+</table>
+
+<h2>LangChain4j 的两层抽象</h2>
+
+<pre><code>
+High Level:   AI Services (声明接口) + agentic 模块 (工作流 DSL)
+    ↑ 自动处理工具调用、记忆、RAG、输出解析
+    │
+Low Level:    ChatModel / ChatMemory / EmbeddingStore
+    ↑ 完全自由，但要写胶水代码
+</code></pre>
+
+<p>Spring AI 的设计哲学是"融入 Spring"——你不需要学新的编程范式。LangChain4j 的设计哲学是"接口即契约"——<strong>声明一个 Java 接口，框架自动生成实现</strong>。这很像 Spring Data JPA 或 Retrofit。</p>
+
+<h2>第一个 LangChain4j Agent：AI Service</h2>
+
+<pre><code>// 1. 声明接口——这就是你的 Agent
+interface Assistant {
+    String chat(String userMessage);
+}
+
+// 2. 构建实现
+ChatModel model = OpenAiChatModel.builder()
+    .apiKey(System.getenv("OPENAI_API_KEY"))
+    .modelName("gpt-4o-mini")
+    .build();
+
+Assistant assistant = AiServices.create(Assistant.class, model);
+
+// 3. 使用——就像调用普通 Java 方法
+String answer = assistant.chat("Hello!");</code></pre>
+
+<div class="callout info">
+  <div class="callout-title">对比 Spring AI</div>
+  <p>Spring AI 的等价写法需要 ChatClient Builder、prompt()、call()、content() 多个步骤。LangChain4j 的 AI Service 把 Agent 伪装成一个普通的 Java 接口——调用即执行。</p>
+</div>
+
+<h2>加工具：@Tool 注解</h2>
+
+<p>LangChain4j 的 @Tool 和 Spring AI 几乎一模一样，但注册方式不同：</p>
+
+<pre><code>class Calculator {
+    @Tool("计算两个数的和")
+    double add(double a, double b) { return a + b; }
+
+    @Tool("返回给定数的平方根")
+    double squareRoot(double x) { return Math.sqrt(x); }
+}
+
+// 通过 AiServices.builder() 注册
+Assistant assistant = AiServices.builder(Assistant.class)
+    .chatModel(model)
+    .tools(new Calculator())   // ← 注册工具
+    .build();
+
+String answer = assistant.chat("475695037565 的平方根是多少？");
+// → "689706.486532"  ← LLM 自动调用了 squareRoot</code></pre>
+
+<div class="callout warn">
+  <div class="callout-title">关键差异：接口方法定义</div>
+  <p>Spring AI 中每个 ChatClient 调用可以独立指定工具（<code>chatClient.prompt().tools(...)</code>），而 LangChain4j 的工具是<strong>绑定到 AI Service 实例</strong>的——同一个 Service 实例的所有调用共享同一套工具。如果需要不同调用用不同工具，需要创建多个 Service 实例。</p>
+</div>
+
+<h2>加记忆：ChatMemoryProvider</h2>
+
+<p>LangChain4j 的记忆管理比 Spring AI 更灵活——通过 @MemoryId 参数区分不同用户/会话：</p>
+
+<pre><code>interface Assistant {
+    String chat(@MemoryId int memoryId, @UserMessage String message);
+}
+
+Assistant assistant = AiServices.builder(Assistant.class)
+    .chatModel(model)
+    .chatMemoryProvider(memoryId -> MessageWindowChatMemory.withMaxMessages(10))
+    .build();
+
+// 用户 1 和 用户 2 各自的对话记忆完全隔离
+String answer1 = assistant.chat(1, "我叫 Klaus");
+String answer2 = assistant.chat(2, "我叫 Francine");
+
+// Klaus 问"我叫什么？" → "你叫 Klaus"
+assistant.chat(1, "我叫什么？");</code></pre>
+
+<div class="callout tip">
+  <div class="callout-title">对比 Spring AI</div>
+  <p>Spring AI 需要每次调用时传入 <code>ChatMemory.CONVERSATION_ID</code> 参数。LangChain4j 通过 <code>@MemoryId</code> 把它内化到了方法签名中——更透明，但也更侵入（接口需要这个参数）。</p>
+</div>
+
+<h2>完整版 WeatherAgent：LangChain4j 版</h2>
+
+<p>把第2课的 Spring AI WeatherAgent 用 LangChain4j 重写：</p>
+
+<pre><code>// 工具类——和 Spring AI 版本几乎一样
+class WeatherTools {
+    private static final Map&lt;String, String&gt; DATA = Map.of(
+        "北京", "晴天 28°C 湿度45%",
+        "上海", "多云 26°C 湿度65%"
+    );
+
+    @Tool("获取指定城市的天气，参数 city 为城市名")
+    String getWeather(String city) {
+        return DATA.getOrDefault(city, "未找到该城市天气");
+    }
+
+    @Tool("获取当前日期时间")
+    String getCurrentDateTime() {
+        return LocalDateTime.now().toString();
+    }
+}
+
+// AI Service 接口——Agent 的契约
+interface WeatherAgent {
+    @SystemMessage("你是一个天气助手，用中文回答。回答前先查天气。")
+    String ask(@MemoryId String sessionId, @UserMessage String question);
+}
+
+// 构建
+ChatModel model = OpenAiChatModel.builder()
+    .apiKey(System.getenv("OPENAI_API_KEY"))
+    .build();
+
+WeatherAgent agent = AiServices.builder(WeatherAgent.class)
+    .chatModel(model)
+    .tools(new WeatherTools())
+    .chatMemoryProvider(id -> MessageWindowChatMemory.withMaxMessages(20))
+    .build();
+
+// 使用
+agent.ask("session-1", "北京今天天气怎么样？适合出门吗？");
+agent.ask("session-1", "刚才说的是哪个城市？");  // 有记忆！</code></pre>
+
+<h2>跨框架核心概念对照表</h2>
+
+<table>
+  <tr><th>概念</th><th>Spring AI</th><th>LangChain4j</th></tr>
+  <tr><td>LLM 调用</td><td><code>ChatClient.prompt().call().content()</code></td><td><code>ChatModel.chat()</code> 或 <code>AiServices.create()</code></td></tr>
+  <tr><td>工具定义</td><td><code>@Tool(description="...")</code> + <code>.tools(obj)</code></td><td><code>@Tool("描述")</code> + <code>.tools(obj)</code></td></tr>
+  <tr><td>工具参数</td><td><code>@ToolParam(description="...")</code></td><td><code>@P("描述")</code></td></tr>
+  <tr><td>系统提示</td><td><code>.defaultSystem("...")</code></td><td><code>@SystemMessage("...")</code></td></tr>
+  <tr><td>用户消息</td><td><code>.user("...")</code></td><td><code>@UserMessage("...")</code> 或方法参数</td></tr>
+  <tr><td>记忆</td><td><code>MessageChatMemoryAdvisor</code> + advisor param</td><td><code>ChatMemoryProvider</code> + <code>@MemoryId</code></td></tr>
+  <tr><td>结构化输出</td><td><code>.entity(POJO.class)</code></td><td>方法返回类型自动映射</td></tr>
+  <tr><td>流式</td><td><code>.stream().content()</code> → <code>Flux&lt;String&gt;</code></td><td><code>TokenStream</code> 或 <code>Flux&lt;String&gt;</code></td></tr>
+</table>
+
+<h2>自检</h2>
+
+<div class="quiz" id="q1">
+  <div class="quiz-question">Q1: LangChain4j 的 AI Service 在设计模式上最像哪个 Java 技术？</div>
+  <div class="quiz-option" data-answer="wrong">A. JDBC Template</div>
+  <div class="quiz-option" data-answer="correct">B. Spring Data JPA / Retrofit</div>
+  <div class="quiz-option" data-answer="wrong">C. Servlet Filter</div>
+  <div class="quiz-option" data-answer="wrong">D. Java RMI</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q2">
+  <div class="quiz-question">Q2: LangChain4j 中区分不同用户的对话记忆使用什么注解？</div>
+  <div class="quiz-option" data-answer="wrong">A. @UserId</div>
+  <div class="quiz-option" data-answer="correct">B. @MemoryId</div>
+  <div class="quiz-option" data-answer="wrong">C. @SessionId</div>
+  <div class="quiz-option" data-answer="wrong">D. @ConversationId</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q3">
+  <div class="quiz-question">Q3: 哪个注解用于给 LangChain4j 的工具参数添加描述？</div>
+  <div class="quiz-option" data-answer="wrong">A. @ToolParam</div>
+  <div class="quiz-option" data-answer="correct">B. @P</div>
+  <div class="quiz-option" data-answer="wrong">C. @Param</div>
+  <div class="quiz-option" data-answer="wrong">D. @ToolArg</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<script>
+document.querySelectorAll('.quiz-option').forEach(opt => {
+  opt.addEventListener('click', function() {
+    const quiz = this.parentElement;
+    quiz.querySelectorAll('.quiz-option').forEach(o => o.classList.remove('selected','correct','wrong'));
+    this.classList.add('selected');
+    const fb = quiz.querySelector('.quiz-feedback');
+    if (this.dataset.answer === 'correct') {
+      this.classList.add('correct');
+      fb.textContent = '✓ 正确！';
+      fb.className = 'quiz-feedback correct show';
+    } else {
+      this.classList.add('wrong');
+      fb.textContent = '✗ 再看看。';
+      fb.className = 'quiz-feedback wrong show';
+    }
+  });
+});
+</script>
+
+<div class="action-bar">
+  <span>⏱ 预计学习时间：15 分钟（含重写 WeatherAgent 5min）</span>
+  <span>📖 <a href="../reference/glossary.html">术语表</a></span>
+  <span>📄 <a href="https://docs.langchain4j.dev/tutorials/ai-services" target="_blank">AI Services 文档</a></span>
+  <span>📄 <a href="https://docs.langchain4j.dev/tutorials/tools" target="_blank">Tools 文档</a></span>
+</div>
+
+<div class="nav">
+  <a href="0004-spring-ai-effective-agent-patterns.html">← 第4课：五种 Agent 模式</a>
+  <a href="0006-langchain4j-agentic-workflows.html">下一课：langchain4j-agentic 工作流 DSL →</a>
+</div>
+
+<footer>
+  <p>LLM Agent 开发课程 · 第5课 · 有问题随时问我</p>
+  <p>基于 LangChain4j 官方 AI Services & Tools 文档</p>
+</footer>
+
+</body>
+</html>

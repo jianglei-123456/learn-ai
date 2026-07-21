@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第6课：langchain4j-agentic —— 多 Agent 编排 DSL</title>
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+
+<h1>第6课：langchain4j-agentic —— 多 Agent 编排 DSL</h1>
+
+<p>
+  第5课我们用 <strong>一个</strong> AI Service 做了 Agent。但现实中的复杂任务需要<strong>多个 Agent 协作</strong>。
+  langchain4j-agentic 模块就是为了这个而生的——它提供了一套声明式 DSL，让你像搭积木一样编排多个 Agent。
+</p>
+
+<h2>先理解两个新概念</h2>
+
+<h3>@Agent 注解 — 升级版的 AI Service</h3>
+
+<p>普通 AI Service 加上 <code>@Agent</code> 注解，就变成了可编排的 Agent。关键是多了两个能力：<code>outputKey</code>（输出写入共享上下文）和 <code>description</code>（让其他 Agent 知道它的能力）。</p>
+
+<pre><code>// 普通 AI Service：调用即返回，无共享状态
+interface Assistant { String chat(String msg); }
+
+// @Agent：输出写入 AgenticScope，可被其他 Agent 消费
+public interface CreativeWriter {
+    @Agent(outputKey = "story", description = "根据主题创作故事")
+    String generateStory(@V("topic") String topic);
+}</code></pre>
+
+<h3>AgenticScope — Agent 之间的"黑板"</h3>
+
+<p>AgenticScope 是 langchain4j-agentic 最核心的概念——它是一个所有 Agent 共享的键值对上下文。
+每个 Agent 从它<strong>读取输入</strong>，再把<strong>结果写入</strong>它。工作流通过这张"黑板"传递数据。</p>
+
+<pre><code>// AgenticScope 就像一个共享 Map
+agenticScope.writeState("story", "从前有一座山...");    // 写入
+String story = agenticScope.readState("story", "");       // 读取</code></pre>
+
+<div class="callout info">
+  <div class="callout-title">对比 Spring AI</div>
+  <p>Spring AI 中没有等价概念——你需要自己管理 ThreadLocal、传参、或保存到数据库。
+  AgenticScope 把这个"工作流上下文"标准化了，所有 Agent 自动读写。</p>
+</div>
+
+<h2>五大工作流模式速览</h2>
+
+<table>
+  <tr><th>模式</th><th>Builder</th><th>做什么</th><th>类比 Anthropic 模式</th></tr>
+  <tr><td>Sequential</td><td><code>sequenceBuilder()</code></td><td>Agent 按顺序执行，输出 → 输入</td><td>Chain Workflow</td></tr>
+  <tr><td>Loop</td><td><code>loopBuilder()</code></td><td>重复执行直到满足条件</td><td>Evaluator-Optimizer</td></tr>
+  <tr><td>Parallel</td><td><code>parallelBuilder()</code></td><td>多个 Agent 同时执行</td><td>Parallelization</td></tr>
+  <tr><td>ParallelMapper</td><td><code>parallelMapperBuilder()</code></td><td>同一 Agent 对集合每项并发执行</td><td>Parallelization（批量版）</td></tr>
+  <tr><td>Conditional</td><td><code>conditionalBuilder()</code></td><td>根据条件选择执行哪个 Agent</td><td>Routing</td></tr>
+</table>
+
+<p>更厉害的是——<strong>这些模式可以嵌套组合</strong>。一个 Sequential 的子 Agent 可以是一个 Loop，一个 Loop 的子 Agent 可以是一个 Parallel。</p>
+
+<h2>模式一：Sequential — 流水线</h2>
+
+<p>最基础的编排模式：多个 Agent 一个接一个执行，前一个的输出自动成为后一个的输入。</p>
+
+<pre><code>// 定义三个 Agent
+CreativeWriter writer = AgenticServices.agentBuilder(CreativeWriter.class)
+    .chatModel(model).outputKey("story").build();
+
+AudienceEditor audienceEditor = AgenticServices.agentBuilder(AudienceEditor.class)
+    .chatModel(model).outputKey("story").build();
+
+StyleEditor styleEditor = AgenticServices.agentBuilder(StyleEditor.class)
+    .chatModel(model).outputKey("story").build();
+
+// 串联成流水线
+NovelCreator pipeline = AgenticServices
+    .sequenceBuilder(NovelCreator.class)
+    .subAgents(writer, audienceEditor, styleEditor)
+    .outputKey("story")
+    .build();
+
+// 一次调用，三步自动执行
+String story = pipeline.createNovel("龙与巫师", "青少年", "奇幻");</code></pre>
+
+<p>注意上面三个 Agent 的 <code>outputKey</code> 都是 <code>"story"</code>——每步都<strong>覆盖</strong>同一个 key，
+下一步就从 AgenticScope 读到最新的故事，实现无缝传递。</p>
+
+<div class="callout tip">
+  <div class="callout-title">Typed vs Untyped</div>
+  <p><code>sequenceBuilder(NovelCreator.class)</code> 创建一个有类型接口的 Agent，调用时传强类型参数。
+  如果不传接口（<code>sequenceBuilder()</code>），返回 <code>UntypedAgent</code>，调用时传 <code>Map&lt;String, Object&gt;</code>。
+  有类型接口更安全，Untyped 更灵活——视场景选择。</p>
+</div>
+
+<h2>模式二：Loop — 迭代优化</h2>
+
+<p>经典的 Evaluator-Optimizer 模式：一个 Agent 打分，一个 Agent 优化，循环直到质量达标。</p>
+
+<pre><code>// 评分 Agent：给故事风格打分 (0.0 ~ 1.0)
+StyleScorer scorer = AgenticServices.agentBuilder(StyleScorer.class)
+    .chatModel(model).outputKey("score").build();
+
+StyleEditor editor = AgenticServices.agentBuilder(StyleEditor.class)
+    .chatModel(model).outputKey("story").build();
+
+// 循环：每轮先评分再编辑，分数 ≥ 0.8 时停止
+UntypedAgent reviewLoop = AgenticServices.loopBuilder()
+    .subAgents(scorer, editor)
+    .maxIterations(5)
+    .exitCondition(scope -> scope.readState("score", 0.0) >= 0.8)
+    .build();
+
+// Loop 本身也是 Agent，可以嵌入 Sequential
+StyledWriter finalPipeline = AgenticServices.sequenceBuilder(StyledWriter.class)
+    .subAgents(writer, reviewLoop)   // writer 写初稿 → reviewLoop 迭代优化
+    .outputKey("story")
+    .build();</code></pre>
+
+<div class="callout warn">
+  <div class="callout-title">性能提示</div>
+  <p>Loop 中的每轮迭代都是一次 LLM 调用。<code>maxIterations</code> 是硬上限——防止无限循环烧 Token。
+  建议同时设置 exitCondition 和 maxIterations，给模型明确的"做到什么程度算好"和"最多试几次"。</p>
+</div>
+
+<h2>模式三：Conditional — 条件路由</h2>
+
+<p>先分类再分发：一个 Router Agent 判断输入类型，根据分类结果选择不同的处理 Agent。</p>
+
+<pre><code>// 路由 Agent：把请求分为 medical / legal / technical
+CategoryRouter router = AgenticServices.agentBuilder(CategoryRouter.class)
+    .chatModel(model).outputKey("category").build();
+
+// 三个专家 Agent——输出都写到 "response"
+MedicalExpert medical = AgenticServices.agentBuilder(MedicalExpert.class)
+    .chatModel(model).outputKey("response").build();
+
+LegalExpert legal = AgenticServices.agentBuilder(LegalExpert.class)
+    .chatModel(model).outputKey("response").build();
+
+TechnicalExpert tech = AgenticServices.agentBuilder(TechnicalExpert.class)
+    .chatModel(model).outputKey("response").build();
+
+// 条件编排：根据 category 的值选择
+UntypedAgent experts = AgenticServices.conditionalBuilder()
+    .subAgents(
+        scope -> scope.readState("category", UNKNOWN) == MEDICAL, medical,
+        scope -> scope.readState("category", UNKNOWN) == LEGAL,   legal,
+        scope -> scope.readState("category", UNKNOWN) == TECHNICAL, tech
+    )
+    .build();
+
+// 把路由 + 分发串联起来
+ExpertRouterAgent fullAgent = AgenticServices
+    .sequenceBuilder(ExpertRouterAgent.class)
+    .subAgents(router, experts)
+    .outputKey("response")
+    .build();
+
+fullAgent.ask("我腿断了该怎么办");  // → 自动路由到 MedicalExpert</code></pre>
+
+<div class="callout info">
+  <div class="callout-title">不用 @Conditional 注解</div>
+  <p>langchain4j-agentic 没有 <code>@Conditional</code> 注解——条件路由通过代码完成（<code>subAgents(condition, agent)</code>）。
+  这让你可以写任意复杂的条件逻辑（查数据库、调用外部服务等），不限于 AgenticScope 内的值。</p>
+</div>
+
+<h2>AgenticScope 高级特性速查</h2>
+
+<table>
+  <tr><th>特性</th><th>方法</th><th>干什么</th></tr>
+  <tr><td>optional agents</td><td><code>.optional(true)</code></td><td>参数缺失时跳过而非报错</td></tr>
+  <tr><td>async agents</td><td><code>.async(true)</code></td><td>异步执行，不阻塞后续 Agent</td></tr>
+  <tr><td>dynamic model</td><td><code>.chatModel(scope -> pick(scope))</code></td><td>根据 AgenticScope 状态动态选择 LLM</td></tr>
+  <tr><td>error handler</td><td><code>.errorHandler(ctx -> ...)</code></td><td>捕获异常并决定 retry/ignore/throw</td></tr>
+  <tr><td>streaming</td><td><code>.streamingChatModel(m)</code></td><td>支持 TokenStream 返回类型</td></tr>
+</table>
+
+<h2>AgentMonitor —— 可视化调试</h2>
+
+<p>多 Agent 编排最难的是什么？<strong>不知道 Agent 之间怎么传的数据</strong>。
+AgentMonitor 自动记录所有 Agent 的调用树并生成 HTML 报告。</p>
+
+<pre><code>// 创建一个 Monitor
+AgentMonitor monitor = new AgentMonitor();
+
+// 注册到根 Agent（顶层编排 Agent）
+UntypedAgent pipeline = AgenticServices.sequenceBuilder()
+    .subAgents(writer, reviewLoop)
+    .listener(monitor)          // ← 监控整个调用树
+    .outputKey("story")
+    .build();
+
+pipeline.invoke(input);
+
+// 生成 HTML 报告
+HtmlReportGenerator.generateReport(monitor, Path.of("report.html"));
+
+// 或让 Agent 接口继承 MonitoredAgent，自动获得 monitor
+public interface StyledWriter extends MonitoredAgent { ... }
+StyledWriter agent = ...;
+AgentMonitor monitor = agent.agentMonitor();  // 自动创建</code></pre>
+
+<div class="callout tip">
+  <div class="callout-title">报告里有什么？</div>
+  <p>HTML 报告包含<strong>两部分</strong>：左侧是 Agent 编排拓扑图（谁调用了谁），右侧是每次调用树详情
+  （Agent 名、耗时、Token 数、输入输出、嵌套子调用）。循环中的每次迭代都独立展示。</p>
+</div>
+
+<h2>langchain4j-agentic vs Spring AI Agent 模式</h2>
+
+<table>
+  <tr><th>Anthropic 模式</th><th>Spring AI 实现方式</th><th>langchain4j-agentic 实现方式</th></tr>
+  <tr><td>Chain Workflow</td><td>手写代码调用多个 ChatClient</td><td><code>sequenceBuilder()</code> 声明式串联</td></tr>
+  <tr><td>Routing</td><td>手写 if/switch 分派</td><td><code>conditionalBuilder()</code> 条件路由</td></tr>
+  <tr><td>Parallelization</td><td>手写线程池 + CompletableFuture</td><td><code>parallelBuilder()</code> / <code>parallelMapperBuilder()</code></td></tr>
+  <tr><td>Evaluator-Optimizer</td><td>手写 while 循环</td><td><code>loopBuilder()</code> 循环优化</td></tr>
+  <tr><td>Orchestrator-Workers</td><td>手写编排逻辑</td><td>组合 builder 嵌套实现</td></tr>
+  <tr><td>上下文传递</td><td>手动传参或 ThreadLocal</td><td><code>AgenticScope</code> 自动共享</td></tr>
+  <tr><td>可观测性</td><td>无内置（需自己加 Micrometer）</td><td><code>AgentMonitor</code> + HTML 报告</td></tr>
+</table>
+
+<p><strong>核心差异</strong>：Spring AI 给的是砖头（ChatClient），你自己砌墙；langchain4j-agentic 给的是模板（Builder），你拼积木。</p>
+
+<h2>自检</h2>
+
+<div class="quiz" id="q1">
+  <div class="quiz-question">Q1: langchain4j-agentic 中 Agent 之间通过什么共享数据？</div>
+  <div class="quiz-option" data-answer="wrong">A. ThreadLocal</div>
+  <div class="quiz-option" data-answer="correct">B. AgenticScope</div>
+  <div class="quiz-option" data-answer="wrong">C. AgentContext</div>
+  <div class="quiz-option" data-answer="wrong">D. SharedMemory</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q2">
+  <div class="quiz-question">Q2: 以下哪个模式用于实现 "评审 → 修改 → 再评审" 的迭代优化？</div>
+  <div class="quiz-option" data-answer="wrong">A. Conditional 模式</div>
+  <div class="quiz-option" data-answer="correct">B. Loop 模式</div>
+  <div class="quiz-option" data-answer="wrong">C. Sequential 模式</div>
+  <div class="quiz-option" data-answer="wrong">D. Parallel 模式</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q3">
+  <div class="quiz-question">Q3: Conditional 工作流中，选择哪个 Agent 执行的条件写在什么地方？</div>
+  <div class="quiz-option" data-answer="wrong">A. 注解 @Conditional 中</div>
+  <div class="quiz-option" data-answer="correct">B. conditionalBuilder().subAgents(条件, agent) 代码中</div>
+  <div class="quiz-option" data-answer="wrong">C. AgenticScope 配置文件中</div>
+  <div class="quiz-option" data-answer="wrong">D. @Agent 注解的 routeTo 属性中</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q4">
+  <div class="quiz-question">Q4: AgentMonitor 生成的 HTML 报告包含哪两部分？</div>
+  <div class="quiz-option" data-answer="wrong">A. 日志摘要 + 异常堆栈</div>
+  <div class="quiz-option" data-answer="correct">B. 编排拓扑图 + 调用树详情</div>
+  <div class="quiz-option" data-answer="wrong">C. Token 报表 + 成本分析</div>
+  <div class="quiz-option" data-answer="wrong">D. Prompt 模板 + 响应内容</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<script>
+document.querySelectorAll('.quiz-option').forEach(opt => {
+  opt.addEventListener('click', function() {
+    const quiz = this.parentElement;
+    quiz.querySelectorAll('.quiz-option').forEach(o => o.classList.remove('selected','correct','wrong'));
+    this.classList.add('selected');
+    const fb = quiz.querySelector('.quiz-feedback');
+    if (this.dataset.answer === 'correct') {
+      this.classList.add('correct');
+      fb.textContent = '✓ 正确！';
+      fb.className = 'quiz-feedback correct show';
+    } else {
+      this.classList.add('wrong');
+      fb.textContent = '✗ 再看看。';
+      fb.className = 'quiz-feedback wrong show';
+    }
+  });
+});
+</script>
+
+<h2>动手练习</h2>
+
+<div class="callout">
+  <p><strong>任务</strong>：实现一个 <code>EssayPipeline</code>，用 langchain4j-agentic 完成论文生成：</p>
+  <ol>
+    <li><strong>Writer Agent</strong>：根据主题写初稿（300 字以内）</li>
+    <li><strong>GrammarChecker Agent</strong>：检查语法并修正（outputKey 也是 "essay"）</li>
+    <li><strong>ReviewLoop</strong>：评分 Agent（0~1 分）+ 润色 Agent，循环直到 ≥ 0.9 或最多 3 轮</li>
+    <li>用 <code>sequenceBuilder</code> 串联：Writer → GrammarChecker → ReviewLoop</li>
+    <li>注册 <code>AgentMonitor</code>，运行后生成 HTML 报告</li>
+  </ol>
+  <p><strong>验证标准</strong>：HTML 报告能清晰展示 3 个 Agent 的调用顺序和 ReviewLoop 中的迭代次数。</p>
+</div>
+
+<div class="action-bar">
+  <span>⏱ 预计学习时间：15 分钟（含练习 8min）</span>
+  <span>📖 <a href="../reference/glossary.html">术语表</a></span>
+  <span>📄 <a href="https://docs.langchain4j.dev/tutorials/agents" target="_blank">langchain4j-agentic 官方文档</a></span>
+</div>
+
+<div class="nav">
+  <a href="0005-langchain4j-agent-overview.html">← 第5课：LangChain4j AI Service</a>
+  <a href="0007-agentscope-reactor-harness.html">下一课：AgentScope Java —— ReActAgent & HarnessAgent →</a>
+</div>
+
+<footer>
+  <p>LLM Agent 开发课程 · 第6课 · 有问题随时问我</p>
+  <p>基于 langchain4j-agentic 官方 Agents and Agentic AI 文档</p>
+</footer>
+
+</body>
+</html>

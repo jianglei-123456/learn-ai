@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第4课：五种 Agent 模式 —— Anthropic 论文的 Spring AI 实现</title>
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+
+<h1>第4课：五种 Agent 模式 —— Anthropic 论文的 Spring AI 实现</h1>
+
+<p>
+  前两课学了工具调用和记忆——它们是 Agent 的"器官"。这一课学 Agent 的"骨架"——
+  基于 Anthropic <a href="https://www.anthropic.com/research/building-effective-agents" target="_blank">Building Effective Agents</a>
+  论文，Spring AI 实现的五种架构模式。
+</p>
+
+<h2>Workflow vs Agent：先分清两个概念</h2>
+
+<p>Anthropic 论文的核心洞见：</p>
+<ul>
+  <li><strong>Workflow</strong>：LLM 和工具通过<strong>预定义代码路径</strong>编排——更可预测，更适合企业场景</li>
+  <li><strong>Agent</strong>：LLM <strong>动态决定</strong>自己的流程和工具使用——更灵活但更不可控</li>
+</ul>
+
+<blockquote>从最简单的模式开始，只在确实需要时才增加复杂度。大多数生产系统用 Workflow 就够了。</blockquote>
+
+<h2>模式一：Chain Workflow（链式工作流）</h2>
+
+<p>将复杂任务拆分为有序步骤，前一步输出 = 后一步输入。适合<strong>任务有明确步骤链</strong>的场景。</p>
+
+<pre><code>public class ChainWorkflow {
+    private final ChatClient chatClient;
+    private final String[] systemPrompts;
+
+    public String chain(String userInput) {
+        String response = userInput;
+        for (String prompt : systemPrompts) {
+            String input = String.format("{%s}\n {%s}", prompt, response);
+            response = chatClient.prompt(input).call().content();
+        }
+        return response;
+    }
+}
+
+// 使用示例：翻译 → 润色 → 格式化
+String[] prompts = {
+    "将以下文本翻译成英文：",
+    "将以下英文润色为更正式的商务风格：",
+    "将以下内容格式化为 Markdown："
+};
+ChainWorkflow wf = new ChainWorkflow(chatClient, prompts);
+String result = wf.chain("我们的产品能在5秒内处理百万条数据。");</code></pre>
+
+<div class="callout tip">
+  <div class="callout-title">何时用</div>
+  <p>明确顺序步骤的任务、为准确性牺牲延迟、每步依赖前一步输出的场景。如：文档处理流水线、多阶段内容生成。</p>
+</div>
+
+<h2>模式二：Parallelization Workflow（并行化工作流）</h2>
+
+<p>多个 LLM 同时处理独立子任务，结果由程序聚合。适合<strong>大量相似但独立的处理</strong>。</p>
+
+<pre><code>public class ParallelizationWorkflow {
+    private final ChatClient chatClient;
+    private final int maxConcurrency;
+
+    public List&lt;String&gt; parallel(String basePrompt, List&lt;String&gt; items) {
+        var executor = Executors.newFixedThreadPool(maxConcurrency);
+        var futures = items.stream()
+            .map(item -> CompletableFuture.supplyAsync(() ->
+                chatClient.prompt(basePrompt + item).call().content(), executor
+            ))
+            .toList();
+        return futures.stream().map(CompletableFuture::join).toList();
+    }
+}
+
+// 使用：同时分析多组利益相关者
+var responses = new ParallelizationWorkflow(chatClient, 4)
+    .parallel(
+        "Analyze how market changes will impact this stakeholder: ",
+        List.of("Customers: retail sector",
+                "Employees: workforce trends",
+                "Investors: risk appetite",
+                "Suppliers: supply chain volatility")
+    );
+responses.forEach(System.out::println);</code></pre>
+
+<div class="callout tip">
+  <div class="callout-title">何时用</div>
+  <p>批量处理独立项、需要多个独立视角的任务、处理速度要求高的场景。如：并行翻译多文档、多维度内容审核。</p>
+</div>
+
+<h2>模式三：Routing Workflow（路由工作流）</h2>
+
+<p>LLM 先对输入分类，然后<strong>分发给不同的专用处理器</strong>。适合<strong>输入类型多样化</strong>的场景。</p>
+
+<pre><code>public class RoutingWorkflow {
+    private final ChatClient chatClient;
+    private final Map&lt;String, String&gt; routes;
+
+    public String route(String input) {
+        // Step 1: 分类——让 LLM 判断输入属于哪一类
+        String category = chatClient.prompt()
+            .user("""
+                Classify this request into one of: billing, technical, general.
+                Reply with only the category word.
+                Request: %s
+                """.formatted(input))
+            .call()
+            .content().trim().toLowerCase();
+
+        // Step 2: 分发——用对应的系统提示词处理
+        String systemPrompt = routes.getOrDefault(category, routes.get("general"));
+        return chatClient.prompt()
+            .system(systemPrompt)
+            .user(input)
+            .call()
+            .content();
+    }
+}
+
+// 使用
+var routes = Map.of(
+    "billing",     "You are a billing specialist...",
+    "technical",   "You are a technical support engineer...",
+    "general",     "You are a customer service representative..."
+);
+var wf = new RoutingWorkflow(chatClient, routes);
+wf.route("My account was charged twice last week");  // → billing</code></pre>
+
+<div class="callout tip">
+  <div class="callout-title">何时用</div>
+  <p>复杂任务有不同类别、不同输入需不同处理、分类可准确完成时。如：客服分流、内容审核分类。</p>
+</div>
+
+<h2>模式四：Orchestrator-Workers（编排器-工作器）</h2>
+
+<p>一个 Orchestrator 动态拆分任务 → 分配给多个 Worker → 聚合结果。<strong>最灵活的工作流模式</strong>。</p>
+
+<pre><code>public class OrchestratorWorkersWorkflow {
+    private final ChatClient chatClient;
+
+    public WorkerResponse process(String taskDescription) {
+        // 1. Orchestrator 分析任务，确定子任务
+        String plan = chatClient.prompt()
+            .system("You are an orchestrator. Break down the task into subtasks.")
+            .user(taskDescription)
+            .call().content();
+
+        // 2. Workers 并行处理子任务（此处简化，实际需解析子任务列表）
+        List&lt;String&gt; subtasks = extractSubtasks(plan);
+        var executor = Executors.newFixedThreadPool(subtasks.size());
+        var futures = subtasks.stream()
+            .map(sub -> CompletableFuture.supplyAsync(() ->
+                chatClient.prompt(sub).call().content(), executor
+            ))
+            .toList();
+        List&lt;String&gt; workerOutputs = futures.stream()
+            .map(CompletableFuture::join).toList();
+
+        // 3. 聚合
+        String finalOutput = chatClient.prompt()
+            .system("Synthesize these worker outputs into a cohesive response.")
+            .user(String.join("\n---\n", workerOutputs))
+            .call().content();
+
+        return new WorkerResponse(plan, workerOutputs, finalOutput);
+    }
+}
+
+// 使用
+var wf = new OrchestratorWorkersWorkflow(chatClient);
+var result = wf.process(
+    "Generate both technical and user-friendly docs for a REST API endpoint"
+);
+System.out.println("Plan: " + result.analysis());
+System.out.println("Outputs: " + result.workerResponses());</code></pre>
+
+<div class="callout tip">
+  <div class="callout-title">何时用</div>
+  <p>子任务无法预先确定、需不同方法/视角处理、需自适应问题解决的场景。如：复杂调研报告生成、多角度代码审查。</p>
+</div>
+
+<h2>模式五：Evaluator-Optimizer（评估器-优化器）</h2>
+
+<p>一个 LLM 生成 → 另一个 LLM 评估并反馈 → 循环迭代直到满意。<strong>质量驱动</strong>的模式。</p>
+
+<pre><code>public class EvaluatorOptimizerWorkflow {
+    private final ChatClient chatClient;
+    private final int maxIterations;
+
+    public RefinedResponse loop(String task) {
+        String bestSolution = "";
+        List&lt;String&gt; evolution = new ArrayList<>();
+        double bestScore = Double.MIN_VALUE;
+
+        for (int i = 0; i < maxIterations; i++) {
+            // 1. 生成
+            String generation = chatClient.prompt()
+                .system("You are a code generator. Task: " + task
+                    + (bestSolution.isEmpty() ? "" : "\nPrevious attempt: " + bestSolution))
+                .user("Generate or improve the solution.")
+                .call().content();
+
+            // 2. 评估
+            String evaluationText = chatClient.prompt()
+                .system("Score this solution from 0-10 on correctness, efficiency, readability.")
+                .user(generation)
+                .call().content();
+
+            double score = extractScore(evaluationText);
+            evolution.add("Iteration " + (i+1) + ": score=" + score);
+
+            if (score > bestScore) {
+                bestScore = score;
+                bestSolution = generation;
+            }
+            if (score >= 8.0) break;  // 质量达标，停止
+        }
+        return new RefinedResponse(bestSolution, evolution);
+    }
+}
+
+// 使用
+var wf = new EvaluatorOptimizerWorkflow(chatClient, 5);
+var result = wf.loop("Implement a thread-safe counter class in Java");
+System.out.println("Final: " + result.solution());
+System.out.println("Evolution: " + result.chainOfThought());</code></pre>
+
+<div class="callout tip">
+  <div class="callout-title">何时用</div>
+  <p>有明确评估标准、迭代改进有可衡量价值、多轮评论能提升质量时。如：代码生成+审查、文案优化、翻译校对。</p>
+</div>
+
+<h2>五模式速查表</h2>
+
+<table>
+  <tr><th>模式</th><th>核心思路</th><th>关键代码</th><th>适合</th></tr>
+  <tr><td>Chain</td><td>顺序执行多步</td><td><code>for (prompt : prompts) { response = chat(prompt + response) }</code></td><td>翻译→润色→格式化</td></tr>
+  <tr><td>Parallel</td><td>同时处理独立任务</td><td><code>CompletableFuture.supplyAsync(...)</code></td><td>批量分析、多文档翻译</td></tr>
+  <tr><td>Routing</td><td>分类→分发</td><td>先调一次分类 prompt，再调对应 prompt</td><td>客服分流、内容审核</td></tr>
+  <tr><td>Orch-Worker</td><td>动态拆分+分配</td><td>Orch 规划→Workers 执行→聚合</td><td>复杂调研、多角度分析</td></tr>
+  <tr><td>Eval-Opt</td><td>生成→评估→迭代</td><td><code>while (score < threshold) generate; evaluate; repeat</code></td><td>代码生成、文案优化</td></tr>
+</table>
+
+<h2>Spring AI 的实现优势</h2>
+
+<p>这些都是<strong>代码级的模式实现</strong>，不是框架黑盒。你完全可以自己实现，也可以用 Spring AI 现有的示例代码作为起点（<code>spring-ai-examples/agentic-patterns</code>）：</p>
+<ul>
+  <li><strong>模型可移植</strong>：换一个 starter 依赖就能切换 LLM 提供商</li>
+  <li><strong>类型安全输出</strong>：<code>.entity(POJO.class)</code> 自动映射结构化响应</li>
+  <li><strong>一致的 API</strong>：ChatClient 跨所有模式统一使用</li>
+</ul>
+
+<h2>核心原则：从简单开始</h2>
+
+<blockquote>
+  <p>"Start with the simplest solution. Add complexity only when it demonstrably improves performance."</p>
+  <footer>—— Anthropic, Building Effective Agents</footer>
+</blockquote>
+
+<ol>
+  <li>先用最简单的模式满足需求</li>
+  <li>不要把每个系统都做成全自主 Agent</li>
+  <li>Workflow 比纯 Agent 更容易测试、调试和维护</li>
+</ol>
+
+<h2>动手实践</h2>
+
+<p>选用一个模式实现一个小工具：</p>
+<ul>
+  <li><strong>Chain 模式</strong>：写一个"文言文翻译器"——白话→文言→润色→加注</li>
+  <li><strong>Routing 模式</strong>：写一个"智能客服"——先分类型（退换货/技术/投诉），再给不同答案</li>
+  <li><strong>Eval-Opt 模式</strong>：写一个"代码优化器"——生成一段 Java 代码然后迭代优化 O(n²) 到 O(n)</li>
+</ul>
+
+<h2>自检</h2>
+
+<div class="quiz" id="q1">
+  <div class="quiz-question">Q1: 什么样的场景最适合 Chain Workflow？</div>
+  <div class="quiz-option" data-answer="correct">A. 有明确顺序、每步依赖前一步输出的任务</div>
+  <div class="quiz-option" data-answer="wrong">B. 多个完全独立的任务</div>
+  <div class="quiz-option" data-answer="wrong">C. 需要动态决策的任务</div>
+  <div class="quiz-option" data-answer="wrong">D. 需要多轮迭代优化的任务</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q2">
+  <div class="quiz-question">Q2: Routing Workflow 需要两个 LLM 调用——第一步做什么？</div>
+  <div class="quiz-option" data-answer="correct">A. 对用户输入进行分类</div>
+  <div class="quiz-option" data-answer="wrong">B. 直接回答用户问题</div>
+  <div class="quiz-option" data-answer="wrong">C. 注册路由表</div>
+  <div class="quiz-option" data-answer="wrong">D. 并行执行所有处理器</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q3">
+  <div class="quiz-question">Q3: Anthropic 论文建议的最佳实践是什么？</div>
+  <div class="quiz-option" data-answer="wrong">A. 所有系统都应该用全自主 Agent</div>
+  <div class="quiz-option" data-answer="correct">B. 从最简单的模式开始，只在确实需要时增加复杂度</div>
+  <div class="quiz-option" data-answer="wrong">C. 始终使用多 Agent 协作</div>
+  <div class="quiz-option" data-answer="wrong">D. Workflow 已经过时，应该直接构建 AutoGPT</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<script>
+document.querySelectorAll('.quiz-option').forEach(opt => {
+  opt.addEventListener('click', function() {
+    const quiz = this.parentElement;
+    quiz.querySelectorAll('.quiz-option').forEach(o => o.classList.remove('selected','correct','wrong'));
+    this.classList.add('selected');
+    const fb = quiz.querySelector('.quiz-feedback');
+    if (this.dataset.answer === 'correct') {
+      this.classList.add('correct');
+      fb.textContent = '✓ 正确！';
+      fb.className = 'quiz-feedback correct show';
+    } else {
+      this.classList.add('wrong');
+      fb.textContent = '✗ 再想想。';
+      fb.className = 'quiz-feedback wrong show';
+    }
+  });
+});
+</script>
+
+<div class="action-bar">
+  <span>⏱ 预计学习时间：20 分钟（含练习 8min）</span>
+  <span>📖 <a href="../reference/glossary.html">术语表</a></span>
+  <span>📄 <a href="https://www.anthropic.com/research/building-effective-agents" target="_blank">必读原文：Anthropic Building Effective Agents</a></span>
+  <span>📄 <a href="https://docs.spring.io/spring-ai/reference/api/effective-agents.html" target="_blank">Spring AI 实现文档</a></span>
+  <span>💻 <a href="https://github.com/spring-projects/spring-ai-examples/tree/main/agentic-patterns" target="_blank">GitHub 示例代码</a></span>
+</div>
+
+<div class="nav">
+  <a href="0003-spring-ai-advisors-memory.html">← 第3课：Advisors & Chat Memory</a>
+  <a href="0005-langchain4j-agent-overview.html">下一课：LangChain4j Agent 全景 →</a>
+</div>
+
+<footer>
+  <p>LLM Agent 开发课程 · 第4课 · 有问题随时问我</p>
+  <p>基于 Anthropic 论文 + Spring AI 2.0.0 Building Effective Agents 文档</p>
+</footer>
+
+</body>
+</html>

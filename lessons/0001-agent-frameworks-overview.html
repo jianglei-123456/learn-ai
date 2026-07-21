@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第1课：三大 Agent 框架全景对比</title>
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+
+<h1>第1课：三大 Agent 框架全景对比</h1>
+
+<p>
+  先站在高处看清全貌——了解 Spring AI 2.x、LangChain4j、AgentScope Java 2.x
+  三个框架分别是什么、解决什么问题、核心差异在哪。
+  三个框架都是 <strong>Java 生态</strong>，这对你来说是天然优势。
+</p>
+
+<h2>为什么有三个框架？</h2>
+
+<ul>
+  <li><strong>Spring AI</strong> 由 Broadcom/VMware 维护，是 Spring 生态的官方 AI 扩展，目标用户是 <strong>Java/Spring 企业开发者</strong></li>
+  <li><strong>LangChain4j</strong> 由开源社区驱动，是 LangChain 的 Java 精神继承者，为 <strong>所有 Java 应用</strong> 提供 LLM 集成</li>
+  <li><strong>AgentScope Java 2.x</strong> 由阿里达摩院开发，定位是 <strong>面向生产环境运行智能体的完整平台</strong></li>
+</ul>
+
+<div class="callout info">
+  <div class="callout-title">关键认知</div>
+  <p>三个框架都明确声明 <strong>不是</strong> Python LangChain 的直接移植——它们从 Java 的类型安全、注解、依赖注入和流式 API 出发重新构建。AgentScope 更进一步，把自己定位为"平台"而非"库"，提供了 workspace、会话持久化、对话压缩、沙箱执行等全套工程能力。</p>
+</div>
+
+<h2>核心对比</h2>
+
+<table>
+  <thead>
+    <tr>
+      <th>维度</th>
+      <th>Spring AI 2.x</th>
+      <th>LangChain4j</th>
+      <th>AgentScope Java 2.x</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>语言</td><td>Java</td><td>Java / Kotlin</td><td>Java (JDK 17+)</td></tr>
+    <tr><td>定位</td><td>Spring 生态 AI 扩展</td><td>Java 通用 LLM 框架</td><td>生产级 Agent 运行平台</td></tr>
+    <tr><td>维护方</td><td>Broadcom / Spring 团队</td><td>开源社区</td><td>阿里达摩院</td></tr>
+    <tr><td>构建工具</td><td>Maven / Gradle</td><td>Maven / Gradle</td><td>Maven 3.9+</td></tr>
+    <tr><td>Agent 核心 API</td><td>@Tool + ChatClient + Advisors</td><td>@Agent + AI Services (± agentic 模块)</td><td>ReActAgent (核心) / HarnessAgent (生产)</td></tr>
+    <tr><td>Agent 编排</td><td>5 种 Workflow 模式 (代码级)</td><td>Sequential/Loop/Parallel/Conditional/ParallelMapper + AgenticScope</td><td>Pipeline/Supervisor/Handoffs/Subagents/Debate + Middleware 管道</td></tr>
+    <tr><td>工具调用</td><td>@Tool 注解 / MCP</td><td>@Tool 注解 / MCP</td><td>Tool 接口 / MCP / Agent as Tool</td></tr>
+    <tr><td>记忆管理</td><td>ChatMemory 接口 + Advisor</td><td>ChatMemoryStore 多种策略</td><td>三层记忆：对话 / MEMORY.md / 事实流水账 + Compaction 压缩</td></tr>
+    <tr><td>会话持久化</td><td>无内置（依赖外部存储）</td><td>ChatMemoryStore 可持久化</td><td>内置 AgentStateStore (文件/MySQL/Redis)，天然支持崩溃恢复</td></tr>
+    <tr><td>可观测性</td><td>Observability API</td><td>AgentMonitor + HTML 报告</td><td>Studio + 内置事件流</td></tr>
+    <tr><td>独特能力</td><td>Spring 生态无缝集成</td><td>Quarkus/Helidon/Micronaut 多框架支持</td><td>Workspace/Compaction/Sandbox/HITL/Skills 沉淀</td></tr>
+    <tr><td>依赖注入</td><td>原生 Spring DI</td><td>Spring Boot / Quarkus / Micronaut</td><td>无 DI 依赖（纯 Builder 模式）</td></tr>
+  </tbody>
+</table>
+
+<h2>架构哲学差异</h2>
+
+<h3>Spring AI 2.x：融入 Spring 的 AI 能力</h3>
+<p>
+  Spring AI 不做独立 Agent 框架——在 Spring 已有编程模型上<strong>叠加 AI 能力</strong>。
+  你不需要学习新的编程范式：
+</p>
+<ul>
+  <li>Spring MVC → ChatClient（API 风格与 RestClient/WebClient 一致）</li>
+  <li>Spring AOP → Advisors（拦截器链模式）</li>
+  <li>@Service → @Tool（注解驱动的服务注册）</li>
+</ul>
+
+<div class="callout tip">
+  <div class="callout-title">适合</div>
+  <p>已有 Spring Boot 项目的团队、需要企业级可观测性和运维支持的系统。</p>
+</div>
+
+<h3>LangChain4j：Java 原生的 LLM 工具箱</h3>
+<p>提供<strong>两层抽象</strong>：</p>
+<ul>
+  <li><strong>底层</strong>：ChatModel、EmbeddingStore、UserMessage 等原语——完全控制组合方式</li>
+  <li><strong>高层</strong>：AI Services——声明接口定义 LLM 交互，框架自动处理工具调用、记忆和解析</li>
+</ul>
+<p>
+  <code>langchain4j-agentic</code> 模块提供完整 Agent 编排 DSL：Sequential、Loop、Parallel、Conditional、ParallelMapper
+  以及 AgentMonitor 可观测性、AgenticScope 共享上下文。
+</p>
+
+<div class="callout tip">
+  <div class="callout-title">适合</div>
+  <p>不想绑定 Spring 的 Java 项目、需要灵活选择 LLM 提供商、希望底层控制 Agent 行为的场景。</p>
+</div>
+
+<h3>AgentScope Java 2.x：生产级 Agent 运行平台</h3>
+<p>
+  AgentScope 最大的不同在于——它不只是一个"写 Agent 的库"，而是一个<strong>运行 Agent 的平台</strong>。
+  HarnessAgent 一次性提供了生产环境所需的全部工程能力：
+</p>
+<ul>
+  <li><strong>Workspace</strong>：AGENTS.md 定义人格，MEMORY.md 沉淀知识，skills/ 跨会话复用</li>
+  <li><strong>Compaction</strong>：超阈值自动压缩，提炼长期记忆，超长工具结果自动落盘</li>
+  <li><strong>AgentStateStore</strong>：同一 session 在任何进程恢复完整对话——支持滚动发布和崩溃恢复</li>
+  <li><strong>Sandbox</strong>：工具在隔离环境执行（子进程/Docker/远端），长任务可快照恢复</li>
+  <li><strong>Middleware</strong>：五阶段管道（onAgent→onReasoning→onActing→onModelCall→onSystemPrompt），替代松散 hook</li>
+  <li><strong>HITL</strong>：敏感操作自动暂停等待人工审批，框架内生支持</li>
+</ul>
+
+<div class="callout tip">
+  <div class="callout-title">适合</div>
+  <p>需要长期运行、多租户、状态持久化的生产级 Agent 系统。Agent 需要"越用越强"（技能沉淀、记忆积累）。</p>
+</div>
+
+<h2>同一概念，三套代码：Tool Calling 对比</h2>
+
+<h3>Spring AI 2.x</h3>
+<pre><code>// 定义工具
+@Tool(description = "Get the weather for a city")
+public String getWeather(String city) {
+    return "Sunny, 25°C in " + city;
+}
+
+// 通过 ChatClient 使用
+String response = chatClient.prompt()
+    .user("What's the weather in Beijing?")
+    .tools(new WeatherTools())
+    .call()
+    .content();</code></pre>
+
+<h3>LangChain4j</h3>
+<pre><code>// 定义工具
+@Tool("Get the weather for a city")
+public String getWeather(String city) {
+    return "Sunny, 25°C in " + city;
+}
+
+// 通过 AI Service 使用
+interface Assistant { String chat(String msg); }
+
+Assistant ai = AiServices.builder(Assistant.class)
+    .chatLanguageModel(model)
+    .tools(new WeatherTools())
+    .build();
+ai.chat("What's the weather in Beijing?");</code></pre>
+
+<h3>AgentScope Java 2.x</h3>
+<pre><code>// AgentScope 的 Tool 接口
+public class WeatherTool implements Tool {
+    @Override public String name() { return "get_weather"; }
+    @Override public String description() { return "Get weather for a city"; }
+    @Override public ToolResult call(ToolArguments args) {
+        String city = args.getString("city");
+        return ToolResult.text("Sunny, 25°C in " + city);
+    }
+}
+
+// 在 HarnessAgent 中注册
+HarnessAgent agent = HarnessAgent.builder()
+    .name("weather-bot")
+    .model("dashscope:qwen-plus")
+    .tools(List.of(new WeatherTool()))
+    .build();
+
+agent.call(new UserMessage("北京天气怎么样？"), ctx).block();</code></pre>
+
+<h2>学习路径</h2>
+
+<p>本课程将按以下顺序深入：</p>
+
+<ol>
+  <li><strong>先通 Spring AI 2.x</strong>——与你的 Spring 基础直接衔接，学习成本最低</li>
+  <li><strong>再学 LangChain4j</strong>——通过对比理解不同设计哲学，掌握灵活 Agent 编排</li>
+  <li><strong>最后看 AgentScope Java 2.x</strong>——理解生产级 Agent 平台的设计，掌握长运行、多租户、状态持久化等工程能力</li>
+</ol>
+
+<p>每完成一个框架的核心概念，做一次跨框架横向对比练习，建立选型判断力。</p>
+
+<h2>自检</h2>
+
+<div class="quiz" id="q1">
+  <div class="quiz-question">Q1: AgentScope Java 2.x 的核心入口是？</div>
+  <div class="quiz-option" data-answer="wrong">A. AgentSdk</div>
+  <div class="quiz-option" data-answer="correct">B. HarnessAgent / ReActAgent</div>
+  <div class="quiz-option" data-answer="wrong">C. AgentService</div>
+  <div class="quiz-option" data-answer="wrong">D. AgentClient</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q2">
+  <div class="quiz-question">Q2: 哪个框架原生提供了 Workspace / Compaction / AgentStateStore 等工程能力？</div>
+  <div class="quiz-option" data-answer="wrong">A. Spring AI</div>
+  <div class="quiz-option" data-answer="wrong">B. LangChain4j</div>
+  <div class="quiz-option" data-answer="correct">C. AgentScope Java</div>
+  <div class="quiz-option" data-answer="wrong">D. 三者都有</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q3">
+  <div class="quiz-question">Q3: LangChain4j 的 Agent 编排模块叫什么？</div>
+  <div class="quiz-option" data-answer="wrong">A. langchain4j-workflow</div>
+  <div class="quiz-option" data-answer="correct">B. langchain4j-agentic</div>
+  <div class="quiz-option" data-answer="wrong">C. langchain4j-orchestrator</div>
+  <div class="quiz-option" data-answer="wrong">D. langchain4j-agents</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<script>
+document.querySelectorAll('.quiz-option').forEach(opt => {
+  opt.addEventListener('click', function() {
+    const quiz = this.parentElement;
+    quiz.querySelectorAll('.quiz-option').forEach(o => {
+      o.classList.remove('selected', 'correct', 'wrong');
+    });
+    this.classList.add('selected');
+    const feedback = quiz.querySelector('.quiz-feedback');
+    if (this.dataset.answer === 'correct') {
+      this.classList.add('correct');
+      feedback.textContent = '✓ 正确！';
+      feedback.className = 'quiz-feedback correct show';
+    } else {
+      this.classList.add('wrong');
+      feedback.textContent = '✗ 再想想。';
+      feedback.className = 'quiz-feedback wrong show';
+    }
+  });
+});
+</script>
+
+<div class="action-bar">
+  <span>⏱ 预计学习时间：12 分钟</span>
+  <span>📖 <a href="../reference/glossary.html">术语表</a></span>
+  <span>📄 <a href="https://www.anthropic.com/research/building-effective-agents" target="_blank">必读：Anthropic Building Effective Agents</a></span>
+  <span>📄 <a href="https://java.agentscope.io/v2/zh/docs/index.html" target="_blank">AgentScope 2.0 概览</a></span>
+</div>
+
+<div class="nav">
+  <span></span>
+  <a href="0002-spring-ai-hello-agent.html">下一课：Spring AI 2.x 入门 →</a>
+</div>
+
+<footer>
+  <p>LLM Agent 开发课程 · 第1课 · 有问题随时问我（你的 AI 教练）</p>
+  <p>基于 Spring AI、LangChain4j、AgentScope Java 官方文档</p>
+</footer>
+
+</body>
+</html>

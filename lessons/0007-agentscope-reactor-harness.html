@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>第7课：AgentScope Java 2.x —— ReActAgent 与 HarnessAgent</title>
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+
+<h1>第7课：AgentScope Java 2.x —— ReActAgent 与 HarnessAgent</h1>
+
+<p>
+  前两个框架学完了，第三个也是野心最大的一个：<strong>AgentScope Java 2.x</strong>（阿里达摩院）。
+  它的定位不是"又一个 Agent 框架"，而是<strong>面向生产的 Agent 运行平台</strong>——工程底座（工作区、会话持久化、对话压缩、沙箱）
+  和核心推理引擎深度耦合，开箱即用。
+</p>
+
+<h2>先搞清楚：AgentScope 解决什么问题？</h2>
+
+<p>Spring AI 和 LangChain4j 帮你"构建" Agent。AgentScope 帮你"运行" Agent——而且是在生产环境长时间运行。</p>
+
+<table>
+  <tr><th>框架</th><th>核心问题</th><th>答案</th></tr>
+  <tr><td>Spring AI</td><td>怎么把 LLM 集成到 Spring Boot？</td><td>ChatClient + Advisors + Spring 生态</td></tr>
+  <tr><td>LangChain4j</td><td>怎么声明式和编排多个 Agent？</td><td>AI Services + agentic 工作流 DSL</td></tr>
+  <tr><td>AgentScope</td><td>怎么让 Agent 在生产环境稳定长跑？</td><td>ReActAgent（引擎）+ Harness（工程底座）</td></tr>
+</table>
+
+<p>AgentScope 2.0 的三大支柱：<strong>Harness 工程化</strong>（工作区、压缩、记忆、沙箱）、<strong>企业级分布式部署</strong>（多租户、状态持久化、权限）、<strong>核心抽象升级</strong>（ReActAgent、Middleware、事件流）。</p>
+
+<h2>两层抽象：ReActAgent vs HarnessAgent</h2>
+
+<pre><code>
+HarnessAgent（推荐）:  ReActAgent + 工作区 + 会话持久化 + 对话压缩 + 子Agent + 沙箱
+       ↓ 薄包装
+ReActAgent（裸引擎）: 纯 ReAct 循环 → 推理 → 工具调用 → 观察 → 循环
+</code></pre>
+
+<p>就像 Spring AI 的 ChatClient vs langchain4j-agentic 的 Builder——<code>ReActAgent</code> 是原子能力，<code>HarnessAgent</code> 是生产就绪的完整方案。</p>
+
+<h2>ReActAgent —— 裸 Agent 引擎</h2>
+
+<h3>最简 Agent</h3>
+
+<pre><code>// Maven: agentscope-core + agentscope-extensions-model-dashscope
+ReActAgent agent = ReActAgent.builder()
+    .name("my_agent")
+    .sysPrompt("你是一个有帮助的助手。")
+    .model("dashscope:qwen-plus")  // 字符串形式，自动读 DASHSCOPE_API_KEY
+    .build();
+
+// 调用
+Msg result = agent.call(
+    List.of(new UserMessage("你好，介绍一下你自己")),
+    RuntimeContext.empty()
+).block();
+System.out.println(result.getTextContent());</code></pre>
+
+<div class="callout info">
+  <div class="callout-title">model() 的两种写法</div>
+  <p>字符串形式 <code>.model("dashscope:qwen-plus")</code> 最常用——由 ModelRegistry 解析，自动从环境变量读取 API key。
+  需要精细控制参数时用 Builder：<code>.model(DashScopeChatModel.builder().apiKey("...").modelName("qwen-max").stream(true).build())</code>。
+  支持 dashscope / openai / anthropic / gemini / ollama。</p>
+</div>
+
+<h3>加工具：Toolkit</h3>
+
+<p>AgentScope 的工具管理不是注解驱动的——通过 <code>Toolkit</code> 对象集中注册。这和 Spring AI / LangChain4j 的 <code>@Tool</code> 理念完全不同：</p>
+
+<pre><code>import io.agentscope.core.tool.Toolkit;
+
+// 定义工具类（和 Spring AI / LangChain4j 一样的 @Tool 注解）
+class WeatherTools {
+    @Tool(description = "获取指定城市的天气")
+    String getWeather(@ToolParam(description = "城市名") String city) {
+        return Map.of("北京", "晴天 28°C", "上海", "多云 26°C").getOrDefault(city, "未知");
+    }
+}
+
+// 集中注册
+Toolkit toolkit = new Toolkit();
+toolkit.registerTool(new WeatherTools());
+
+ReActAgent agent = ReActAgent.builder()
+    .name("weather_agent")
+    .sysPrompt("你是一个天气助手，用中文回答。")
+    .model("dashscope:qwen-plus")
+    .toolkit(toolkit)    // ← 所有工具集中管理
+    .build();</code></pre>
+
+<div class="callout tip">
+  <div class="callout-title">Toolkit 还支持 MCP</div>
+  <p>AgentScope 是三个框架中对 MCP 支持最深的——MCP 客户端直接注册到 Toolkit：</p>
+  <pre>McpClientWrapper amap = McpClientBuilder.streamableHttp()
+    .name("amap").url("https://mcp.amap.com/mcp?key=YOUR_KEY").build();
+toolkit.registerMcpClient(amap).block();</pre>
+  <p>注册后 LLM 就能调用高德地图等 MCP 服务的工具，完全透明。</p>
+</div>
+
+<h2>HarnessAgent —— 生产就绪的完整方案</h2>
+
+<p>HarnessAgent 是对 ReActAgent 的薄包装，但带来的工程能力是质的飞跃。</p>
+
+<pre><code>HarnessAgent agent = HarnessAgent.builder()
+    .name("note-taker")
+    .sysPrompt("你是一个帮助用户做笔记的助手。")
+    .model("dashscope:qwen-plus")
+    .workspace(Paths.get(".agentscope/workspace"))    // ← 工作区目录
+    .compaction(CompactionConfig.builder()             // ← 对话压缩
+        .triggerMessages(30)                           // 超过 30 条消息触发压缩
+        .keepMessages(10)                              // 压缩后保留最近 10 条
+        .build())
+    .build();
+
+// 多用户并发——同一个实例，不同 RuntimeContext 各自隔离
+RuntimeContext ctx = RuntimeContext.builder()
+    .sessionId("demo-session")
+    .userId("alice")
+    .build();
+
+// 第一轮
+agent.call(new UserMessage("我叫天宇，今天准备 ReAct 技术分享。"), ctx).block();
+
+// 第二轮——自动恢复上一轮状态，记得"我叫什么"
+agent.call(new UserMessage("我叫什么？我今天要干什么？"), ctx).block();</code></pre>
+
+<p>运行后自动产生的工作区目录树：</p>
+
+<pre><code>.agentscope/workspace/
+├── AGENTS.md                    ← 写一份就是 Agent 的人格（不写也能跑）
+├── agents/note-taker/
+│   └── sessions/                ← 永不压缩的原始对话日志
+~/.agentscope/state/note-taker/  ← 状态存储（工作区之外）
+└── alice/demo-session/
+    └── agent_state.json          ← 自动持久化/恢复</code></pre>
+
+<div class="callout warn">
+  <div class="callout-title">状态存储为什么在工作区之外？</div>
+  <p>状态是恢复工作区的前提——比如沙箱清空后，必须先有状态才能重建工作区。所以 <code>AgentState</code> 默认存在 <code>~/.agentscope/state/</code> 而非工作区目录里。
+  生产环境推荐用 Redis（<code>RedisAgentStateStore</code>）或 MySQL。</p>
+</div>
+
+<h2>事件流式输出</h2>
+
+<p>把 <code>call()</code> 换成 <code>streamEvents()</code>，就能实时拿到文本增量、工具调用开始/结果等类型化事件：</p>
+
+<pre><code>agent.streamEvents(new UserMessage("总结一下 README"))
+    .doOnNext(event -> {
+        if (event.getType() == AgentEventType.TEXT_BLOCK_DELTA) {
+            System.out.print(((TextBlockDeltaEvent) event).getDelta());  // 流式文本
+        } else if (event.getType() == AgentEventType.TOOL_CALL_START) {
+            System.out.println("[tool] " + ((ToolCallStartEvent) event).getToolCallName());
+        }
+    })
+    .blockLast();</code></pre>
+
+<h2>五个关键差异化能力</h2>
+
+<table>
+  <tr><th>能力</th><th>AgentScope 做法</th><th>Spring AI 等价</th><th>LangChain4j 等价</th></tr>
+  <tr><td>对话记忆</td><td><code>AgentStateStore</code> 自动持久化 + 按 <code>(userId, sessionId)</code> 隔离</td><td><code>MessageChatMemoryAdvisor</code> + advisor param 传 sessionId</td><td><code>ChatMemoryProvider</code> + <code>@MemoryId</code></td></tr>
+  <tr><td>对话压缩</td><td><code>CompactionConfig</code> 触发压缩 + 长期事实落 <code>MEMORY.md</code></td><td><code>SimpleLoggerAdvisor</code>（无压缩）</td><td>无内置（需自行实现）</td></tr>
+  <tr><td>工具管理</td><td><code>Toolkit</code> 集中注册（含 MCP）+ <code>enableTaskList()</code></td><td><code>.tools(obj)</code> 分散注册</td><td><code>.tools(obj)</code> 分散注册</td></tr>
+  <tr><td>人机交互</td><td>第一公民：权限三态（允许/审批/拒绝）+ <code>RequireUserConfirmEvent</code></td><td>无内置（需外部实现）</td><td>无内置</td></tr>
+  <tr><td>多租户并发</td><td>同一 Agent 实例 + 不同 <code>RuntimeContext</code> → 自动隔离</td><td>需手动管理 ThreadLocal</td><td>需手动管理（或 AgenticScope）</td></tr>
+</table>
+
+<h2>三框架 Agent 构建对比</h2>
+
+<pre><code>// Spring AI 2.x
+ChatClient client = ChatClient.builder(chatModel)
+    .defaultTools(new WeatherTools())
+    .defaultAdvisors(new MessageChatMemoryAdvisor(memory))
+    .build();
+client.prompt().user("今天上海天气？").advisors(a -> a.param(CHAT_MEMORY_CONVERSATION_ID, "s1")).call().content();
+
+// LangChain4j AI Service
+interface Assistant { String chat(@MemoryId int id, @UserMessage String msg); }
+Assistant a = AiServices.builder(Assistant.class).chatModel(m).tools(new WeatherTools())
+    .chatMemoryProvider(id -> MessageWindowChatMemory.withMaxMessages(10)).build();
+a.chat(1, "今天上海天气？");
+
+// AgentScope HarnessAgent
+HarnessAgent agent = HarnessAgent.builder().name("w").sysPrompt("...").model("dashscope:qwen-plus")
+    .toolkit(toolkit)
+    .workspace(Paths.get(".agentscope/workspace"))
+    .compaction(CompactionConfig.builder().triggerMessages(30).keepMessages(10).build())
+    .build();
+agent.call(new UserMessage("今天上海天气？"), RuntimeContext.builder().sessionId("s1").build()).block();</code></pre>
+
+<div class="callout tip">
+  <div class="callout-title">AgentScope 没有"轻量"模式</div>
+  <p>Spring AI 可以只用一个 ChatClient 就开跑。LangChain4j 可以用 AI Service 快速上手。
+  AgentScope 的 HarnessAgent 一上来就自带工作区、压缩、持久化——看起来"重"，但这就是它的定位：
+  <strong>不做玩具，直击生产</strong>。</p>
+</div>
+
+<h2>自检</h2>
+
+<div class="quiz" id="q1">
+  <div class="quiz-question">Q1: AgentScope 2.0 中，推荐的生产级 Agent 入口是哪个？</div>
+  <div class="quiz-option" data-answer="wrong">A. ChatClient</div>
+  <div class="quiz-option" data-answer="wrong">B. AiServices</div>
+  <div class="quiz-option" data-answer="correct">C. HarnessAgent</div>
+  <div class="quiz-option" data-answer="wrong">D. ReActAgent</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q2">
+  <div class="quiz-question">Q2: AgentScope 中多用户并发隔离的核心机制是什么？</div>
+  <div class="quiz-option" data-answer="wrong">A. ThreadLocal</div>
+  <div class="quiz-option" data-answer="wrong">B. @MemoryId 注解</div>
+  <div class="quiz-option" data-answer="correct">C. RuntimeContext 的 (userId, sessionId)</div>
+  <div class="quiz-option" data-answer="wrong">D. AgenticScope</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q3">
+  <div class="quiz-question">Q3: AgentScope 中工具注册使用什么对象？</div>
+  <div class="quiz-option" data-answer="wrong">A. ToolRegistry</div>
+  <div class="quiz-option" data-answer="wrong">B. @Tool 注解直接绑定到 Agent</div>
+  <div class="quiz-option" data-answer="correct">C. Toolkit 对象（集中注册工具和 MCP 客户端）</div>
+  <div class="quiz-option" data-answer="wrong">D. FunctionCallback</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<div class="quiz" id="q4">
+  <div class="quiz-question">Q4: AgentScope 的工作区（Workspace）核心文件是什么？</div>
+  <div class="quiz-option" data-answer="wrong">A. application.yml</div>
+  <div class="quiz-option" data-answer="correct">B. AGENTS.md（人格定义）</div>
+  <div class="quiz-option" data-answer="wrong">C. config.json</div>
+  <div class="quiz-option" data-answer="wrong">D. agent.yaml</div>
+  <div class="quiz-feedback"></div>
+</div>
+
+<script>
+document.querySelectorAll('.quiz-option').forEach(opt => {
+  opt.addEventListener('click', function() {
+    const quiz = this.parentElement;
+    quiz.querySelectorAll('.quiz-option').forEach(o => o.classList.remove('selected','correct','wrong'));
+    this.classList.add('selected');
+    const fb = quiz.querySelector('.quiz-feedback');
+    if (this.dataset.answer === 'correct') {
+      this.classList.add('correct');
+      fb.textContent = '✓ 正确！';
+      fb.className = 'quiz-feedback correct show';
+    } else {
+      this.classList.add('wrong');
+      fb.textContent = '✗ 再看看。';
+      fb.className = 'quiz-feedback wrong show';
+    }
+  });
+});
+</script>
+
+<h2>动手练习</h2>
+
+<div class="callout">
+  <p><strong>任务</strong>：从零搭建一个 AgentScope HarnessAgent 天气助手：</p>
+  <ol>
+    <li>引入 <code>agentscope-harness</code> + <code>agentscope-extensions-model-dashscope</code></li>
+    <li>创建 <code>WeatherTools</code> 类，用 <code>@Tool</code> 注解定义 <code>getWeather(city)</code> 方法</li>
+    <li>创建 <code>HarnessAgent</code>，配置工作区、对话压缩（30条触发/保留10条）、Toolkit</li>
+    <li>用两个不同 <code>RuntimeContext</code>（alice/session-1 和 bob/session-2）测试多会话隔离</li>
+    <li>写 <code>AGENTS.md</code> 定义 Agent 人格（"你是专业天气顾问，回答需包含穿衣建议"）</li>
+  </ol>
+  <p><strong>验证标准</strong>：alice 和 bob 各自问天气，第二轮各自问"我之前问的是哪个城市？"，答案不串。</p>
+</div>
+
+<div class="action-bar">
+  <span>⏱ 预计学习时间：20 分钟（含练习 10min）</span>
+  <span>📖 <a href="../reference/glossary.html">术语表</a></span>
+  <span>📄 <a href="https://java.agentscope.io/v2/zh/docs/quickstart.html" target="_blank">AgentScope 快速开始</a></span>
+  <span>📄 <a href="https://java.agentscope.io/v2/zh/docs/building-blocks/agent.html" target="_blank">Agent 核心文档</a></span>
+</div>
+
+<div class="nav">
+  <a href="0006-langchain4j-agentic-workflows.html">← 第6课：langchain4j-agentic 工作流</a>
+  <a href="0008-agentscope-middleware-multiagent.html">下一课：Middleware 与多智能体 →</a>
+</div>
+
+<footer>
+  <p>LLM Agent 开发课程 · 第7课 · 有问题随时问我</p>
+  <p>基于 AgentScope Java 2.x 官方快速开始与 Agent 文档</p>
+</footer>
+
+</body>
+</html>
